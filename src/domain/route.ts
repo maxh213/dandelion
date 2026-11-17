@@ -84,7 +84,10 @@ function eligibleUsages(usages: RoutableUsage[], ineligible: string[]): Routable
 }
 
 function offOf(ineligible: string[], blocked: Blocked[], ids: readonly string[]): Off {
-  return { ineligible, blocked: ids.flatMap((id) => (ineligible.includes(id) ? [] : blocked.filter((each) => each.id === id))) };
+  return {
+    ineligible: ids.flatMap((id) => (ineligible.includes(id) ? [id] : [])),
+    blocked: ids.flatMap((id) => (ineligible.includes(id) ? [] : blocked.filter((each) => each.id === id)))
+  };
 }
 
 function offIds({ ineligible, blocked }: Off): string[] {
@@ -204,7 +207,7 @@ function skippedOf(all: Candidate[], off: Off, kiloAvailable: boolean, held: { l
   return {
     blocked: off.blocked,
     ...held,
-    ineligible: ROUTED_IDS.filter((id) => off.ineligible.indexOf(id) !== -1),
+    ineligible: off.ineligible,
     unavailable: ROUTED_IDS.filter((id) => !skippedIds.includes(id) && !all.some((candidate) => candidate.id === id) && !(id === 'kilo' && kiloAvailable))
   };
 }
