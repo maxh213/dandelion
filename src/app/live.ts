@@ -155,7 +155,8 @@ function graphOf(session: Session): NonNullable<LiveView['graph']> {
 }
 
 function whyLines(session: Session, settled: SettledRound, lines: NonNullable<Routes['lines']>): [string[], string[]] {
-  const request = { now: session.clock(), zone: session.zone, why: true };
+  const now = session.clock();
+  const request = { now, zone: session.zone, why: true, blocked: session.eligibility.blocked(now) };
   const [route, high] = (['headroom', 'high'] as const).map((mode) => renderRoute(lines, settled, session.eligibility.ineligible(), { ...request, mode }).out.split('\n').slice(1, -1));
   return [route, high];
 }
@@ -178,6 +179,7 @@ function viewOf(session: Session): LiveView {
     compact: session.compact,
     why: whyOf(session),
     ineligible: session.eligibility.ineligible(),
+    blocked: session.eligibility.blocked(session.clock()),
     hidden: session.hidden.ids(),
     showHidden: session.showHidden,
     zone: session.zone,

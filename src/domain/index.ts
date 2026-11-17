@@ -61,9 +61,9 @@ export {
   type WindowKind
 } from './route.ts';
 
-export { nextLocalMidnight } from './midnight.ts';
+export { nextLocalMidnight, nextLocalTime } from './midnight.ts';
 
-export { openEligibility, openHidden, openHistory, openView, type View, type Eligibility, type Hidden, type History, type HistorySample, type Snapshot, type StateFile } from './eligibility.ts';
+export { openEligibility, openHidden, openHistory, openView, type Block, type View, type Eligibility, type Hidden, type History, type HistorySample, type Snapshot, type StateFile } from './eligibility.ts';
 
 export type UsageWindow = {
   label: string;

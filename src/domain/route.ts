@@ -67,6 +67,10 @@ const CREDIT_ACCOUNTS = new Set(['junie', 'hermes']);
 
 type Candidate = { id: string; windows: RoutableWindow[] };
 
+type Blocked = { id: string; until: string };
+
+type Off = { ineligible: string[]; blocked: Blocked[] };
+
 type Pick = { id: string | undefined; score: number };
 
 export type Tonight = { nowMs: number; midnightMs: number };
@@ -77,6 +81,14 @@ export function isRoutable(usage: RoutableUsage | undefined): usage is RoutableU
 
 function eligibleUsages(usages: RoutableUsage[], ineligible: string[]): RoutableUsage[] {
   return usages.filter((usage) => !ineligible.includes(usage.id));
+}
+
+function offOf(ineligible: string[], blocked: Blocked[], ids: readonly string[]): Off {
+  return { ineligible, blocked: ids.flatMap((id) => (ineligible.includes(id) ? [] : blocked.filter((each) => each.id === id))) };
+}
+
+function offIds({ ineligible, blocked }: Off): string[] {
+  return [...ineligible, ...blocked.map(({ id }) => id)];
 }
 
 export function trips(usedPct: number): boolean {
@@ -144,7 +156,7 @@ type Tripped = { id: string; label: string; usedPct: number; backAt?: string };
 
 type Limited = Tripped & { limit: number };
 
-export type Skipped = { limited: Limited[]; tripped: Tripped[]; ineligible: string[]; unavailable: string[] };
+export type Skipped = { blocked: Blocked[]; limited: Limited[]; tripped: Tripped[]; ineligible: string[]; unavailable: string[] };
 
 type WindowChosen = { rule: 'evaporation' | 'headroom'; id: string; left: number; label?: string; resetsAt?: string };
 
@@ -187,11 +199,13 @@ function belowLimit<T extends { id: string }>(accounts: T[], limited: Limited[])
   return accounts.filter(({ id }) => !limited.some((each) => each.id === id));
 }
 
-function skippedOf(all: Candidate[], ineligible: string[], kiloAvailable: boolean, held: { limited: Limited[]; tripped: Tripped[] }): Skipped {
+function skippedOf(all: Candidate[], off: Off, kiloAvailable: boolean, held: { limited: Limited[]; tripped: Tripped[] }): Skipped {
+  const skippedIds = offIds(off);
   return {
+    blocked: off.blocked,
     ...held,
-    ineligible: ROUTED_IDS.filter((id) => ineligible.indexOf(id) !== -1),
-    unavailable: ROUTED_IDS.filter((id) => !ineligible.includes(id) && !all.some((candidate) => candidate.id === id) && !(id === 'kilo' && kiloAvailable))
+    ineligible: ROUTED_IDS.filter((id) => off.ineligible.indexOf(id) !== -1),
+    unavailable: ROUTED_IDS.filter((id) => !skippedIds.includes(id) && !all.some((candidate) => candidate.id === id) && !(id === 'kilo' && kiloAvailable))
   };
 }
 
@@ -239,8 +253,9 @@ function rivalsOf(candidates: Candidate[], chosen: Chosen | undefined): Rival[] 
   return candidates.filter(({ id }) => id !== chosen.id).map(({ id, windows }) => ({ id, left: bindingLeft(windows) }));
 }
 
-export function routeDecision(usages: RoutableUsage[], now: string, midnight: string, ineligible: string[], limits: Limits): RouteDecision {
-  const eligible = eligibleUsages(usages, ineligible);
+export function routeDecision(usages: RoutableUsage[], now: string, midnight: string, ineligible: string[], limits: Limits, blocked: Blocked[] = []): RouteDecision {
+  const off = offOf(ineligible, blocked, ROUTED_IDS);
+  const eligible = eligibleUsages(usages, offIds(off));
   const all = candidatesOf(eligible);
   const tonight = { nowMs: Date.parse(now), midnightMs: Date.parse(midnight) };
   const limited = limitedOf(all, limits, tonight.nowMs);
@@ -248,7 +263,7 @@ export function routeDecision(usages: RoutableUsage[], now: string, midnight: st
   const candidates = open.filter(isUntripped).filter(hasCreditHeadroom);
   const balance = balanceChoice(eligible);
   const chosen = evaporationChoice(candidates, tonight) ?? headroomChoice(candidates) ?? balance;
-  return { chosen, rivals: rivalsOf(candidates, chosen), skipped: skippedOf(all, ineligible, balance !== undefined, { limited, tripped: trippedOf(open, tonight.nowMs) }) };
+  return { chosen, rivals: rivalsOf(candidates, chosen), skipped: skippedOf(all, off, balance !== undefined, { limited, tripped: trippedOf(open, tonight.nowMs) }) };
 }
 
 export function routeDecisionLine(lines: RouteLines, { chosen }: RouteDecision): string {
@@ -288,8 +303,8 @@ export function swarmOf(lines: RouteLines): SwarmSettings {
   };
 }
 
-export function routeLine(lines: RouteLines, usages: RoutableUsage[], now: string, midnight: string, ineligible: string[]): string {
-  return routeDecisionLine(lines, routeDecision(usages, now, midnight, ineligible, limitsOf(lines)));
+export function routeLine(lines: RouteLines, usages: RoutableUsage[], now: string, midnight: string, ineligible: string[], blocked: Blocked[] = []): string {
+  return routeDecisionLine(lines, routeDecision(usages, now, midnight, ineligible, limitsOf(lines), blocked));
 }
 
 type ChainEntry = { rank: number; name: string; providers: readonly string[]; matcher?: string };
@@ -341,7 +356,7 @@ export type ChainSkip = { rank: number; name: string; usedPct: number | undefine
 
 export type ChainWin = { rank: number; name: string; id: string; usedPct: number };
 
-export type HighDecision = { winner: ChainWin | undefined; skipped: ChainSkip[]; limited: Limited[] };
+export type HighDecision = { winner: ChainWin | undefined; skipped: ChainSkip[]; blocked: Blocked[]; limited: Limited[] };
 
 function leastUsedOpen(entry: ChainEntry, usages: RoutableUsage[]): Account | undefined {
   return openAccounts(entry, usages).sort((a, b) => a.used - b.used)[0];
@@ -368,7 +383,7 @@ function chainCandidates(usages: RoutableUsage[]): Candidate[] {
   });
 }
 
-function chainWalk(usages: RoutableUsage[]): Omit<HighDecision, 'limited'> {
+function chainWalk(usages: RoutableUsage[]): Omit<HighDecision, 'blocked' | 'limited'> {
   const skipped: ChainSkip[] = [];
   for (const entry of HIGH_CHAIN) {
     const open = leastUsedOpen(entry, usages);
@@ -378,18 +393,19 @@ function chainWalk(usages: RoutableUsage[]): Omit<HighDecision, 'limited'> {
   return { winner: undefined, skipped };
 }
 
-export function highDecision(usages: RoutableUsage[], now: string, ineligible: string[], limits: Limits): HighDecision {
-  const eligible = eligibleUsages(usages, ineligible);
+export function highDecision(usages: RoutableUsage[], now: string, ineligible: string[], limits: Limits, blocked: Blocked[] = []): HighDecision {
+  const off = offOf(ineligible, blocked, CHAIN_IDS);
+  const eligible = eligibleUsages(usages, offIds(off));
   const limited = limitedOf(chainCandidates(eligible), limits, Date.parse(now));
-  return { ...chainWalk(belowLimit(eligible, limited)), limited };
+  return { ...chainWalk(belowLimit(eligible, limited)), blocked: off.blocked, limited };
 }
 
 export function highDecisionLine(lines: RouteLines, { winner }: HighDecision): string {
   return winner === undefined ? NO_ROUTE : onAccount(lines.high[winner.name], winner.id);
 }
 
-export function highRouteLine(lines: RouteLines, usages: RoutableUsage[], now: string, ineligible: string[]): string {
-  return highDecisionLine(lines, highDecision(usages, now, ineligible, limitsOf(lines)));
+export function highRouteLine(lines: RouteLines, usages: RoutableUsage[], now: string, ineligible: string[], blocked: Blocked[] = []): string {
+  return highDecisionLine(lines, highDecision(usages, now, ineligible, limitsOf(lines), blocked));
 }
 
 export const ACCOUNT_IDS: readonly string[] = ROUTED_IDS;
@@ -398,7 +414,7 @@ type SeatsMode = 'pack' | 'spread';
 
 export type SeatsRequest = { mode: SeatsMode; requested: number; held: Counts; include: string[]; exclude: string[]; trip?: number; cap: Counts };
 
-type SkipReason = 'excluded' | 'ineligible' | 'unavailable' | 'limited' | 'tripped' | 'no-headless' | 'not-in-chain' | 'spent' | 'balance';
+type SkipReason = 'excluded' | 'ineligible' | 'blocked' | 'unavailable' | 'limited' | 'tripped' | 'no-headless' | 'not-in-chain' | 'spent' | 'balance';
 
 export type SeatSkip = { reason: SkipReason; text: string; backAt?: string };
 
@@ -440,6 +456,7 @@ type SeatContext = {
   trip: number;
   excluded: string[];
   ineligible: string[];
+  blocked: Blocked[];
   limits: Limits;
   tonight: Tonight;
 };
@@ -532,6 +549,11 @@ function ineligibleSkip({ id }: Facts, { ineligible }: SeatContext): SeatSkip | 
   return ineligible.includes(id) ? skipped('ineligible', 'routing off') : undefined;
 }
 
+function blockedSkip({ id }: Facts, { blocked }: SeatContext): SeatSkip | undefined {
+  const block = blocked.find((each) => each.id === id);
+  return block === undefined ? undefined : { reason: 'blocked', text: 'hit its limit', backAt: block.until };
+}
+
 function isUnavailable({ id, usage, windows }: Facts): boolean {
   return id === 'kilo' ? usage?.status !== 'ok' : windows.length === 0;
 }
@@ -598,6 +620,7 @@ function balanceSkip({ id }: Facts, ctx: SeatContext): SeatSkip | undefined {
 const SKIP_RULES: ((facts: Facts, ctx: SeatContext) => SeatSkip | undefined)[] = [
   excludedSkip,
   ineligibleSkip,
+  blockedSkip,
   unavailableSkip,
   limitedSkip,
   trippedSkip,
@@ -776,13 +799,13 @@ function excludedOf(swarm: SwarmSettings, request: SeatsRequest): string[] {
   return [...swarm.exclude, ...request.exclude].filter((id) => !request.include.includes(id));
 }
 
-function seatContext(lines: RouteLines, usages: RoutableUsage[], request: SeatsRequest, ineligible: string[], tonight: Tonight): SeatContext {
+function seatContext(lines: RouteLines, usages: RoutableUsage[], request: SeatsRequest, off: Off, tonight: Tonight): SeatContext {
   const swarm = swarmOf(lines);
-  return { lines, usages, request, swarm, trip: request.trip ?? swarm.trip, excluded: excludedOf(swarm, request), ineligible, limits: limitsOf(lines), tonight };
+  return { lines, usages, request, swarm, trip: request.trip ?? swarm.trip, excluded: excludedOf(swarm, request), ...off, limits: limitsOf(lines), tonight };
 }
 
-export function seatsDecision(lines: RouteLines, usages: RoutableUsage[], request: SeatsRequest, ineligible: string[], now: string, midnight: string): SeatsDecision {
-  const ctx = seatContext(lines, usages, request, ineligible, { nowMs: Date.parse(now), midnightMs: Date.parse(midnight) });
+export function seatsDecision(lines: RouteLines, usages: RoutableUsage[], request: SeatsRequest, ineligible: string[], now: string, midnight: string, blocked: Blocked[] = []): SeatsDecision {
+  const ctx = seatContext(lines, usages, request, { ineligible, blocked }, { nowMs: Date.parse(now), midnightMs: Date.parse(midnight) });
   const accounts = ROUTED_IDS.map((id) => seatableOf(factsOf(id, ctx), ctx));
   const allocation = allocate(accounts, ctx);
   return { trip: ctx.trip, seats: allocation.seats, accounts: accounts.map((account) => accountOf(account, allocation, ctx)) };

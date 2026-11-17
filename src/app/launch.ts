@@ -5,7 +5,9 @@ export type Launch = { command: string; args: string[]; env: Record<string, stri
 
 export type HeadlessLaunch = Launch & { cwd: string; stdin?: string; timeoutMs?: number };
 
-export type HeadlessSpawner = { spawn(launch: HeadlessLaunch): Promise<number | 'missing' | 'timeout'> };
+export type HeadlessExit = { status: number | 'missing' | 'timeout'; stdout: string; stderr: string; endedAt: string };
+
+export type HeadlessSpawner = { spawn(launch: HeadlessLaunch): Promise<HeadlessExit> };
 
 export type Prompt = { path: string; text: string; bytes: number };
 

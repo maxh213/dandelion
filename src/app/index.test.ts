@@ -2610,6 +2610,29 @@ describe('route eligibility state file', () => {
     expect([readFileSync(statePath, 'utf8'), statSync(statePath).mtimeMs]).toEqual([bytes, before]);
   });
 
+  it('routes every command around an account blocked in blocked.json beside the state file, until its time, and never writes it', async () => {
+    writeState('{}');
+    const blockedPath = join(scratch, 'state', 'blocked.json');
+    const bytes = JSON.stringify({ claude: '2026-09-13T17:00:00.000Z' });
+    writeFileSync(blockedPath, bytes);
+    const env = { DANDELION_ROUTES_FILE: ROUTES_FILE, DANDELION_STATE_FILE: statePath };
+    const request = { now: NOW, zone: 'UTC' };
+    const route = await runRoute(routedRunner(), env, { ...request, mode: 'headroom' });
+    expect(route).toEqual({ out: 'model-a high claude-work\n', err: '', code: 0 });
+    expect((await runRoute(routedRunner(), env, { ...request, mode: 'headroom', why: true })).out.split('\n')[2]).toMatch(/^blocked: claude \(hit its limit, back 17:00\)/);
+    const high = await runRoute(routedRunner(), env, { ...request, mode: 'high' });
+    expect(high.out).not.toMatch(/ claude\n$/);
+    const json = JSON.parse((await runJson(routedRunner(), env, request)).out);
+    expect([`${json.route}\n`, `${json.routeHigh}\n`]).toEqual([route.out, high.out]);
+    expect((await runLine(routedRunner(), env, request)).out.endsWith(` → ${route.out}`)).toBe(true);
+    expect(JSON.parse((await runWaybar(routedRunner(), env, request)).out).text).toBe('model-a high claude-work');
+    const spawn = vi.fn<RunSpawner['spawn']>(async () => 0);
+    await runRun(routedRunner(), env, { ...request, mode: 'headroom' }, [], { spawn });
+    expect(spawn.mock.calls[0][0].env).toEqual({ CLAUDE_CONFIG_DIR: WORK_CONFIG_DIR });
+    expect((await runRoute(routedRunner(), env, { now: '2026-09-13T17:00:00.000Z', zone: 'UTC', mode: 'headroom' })).out).toMatch(/ claude\n$/);
+    expect(readFileSync(blockedPath, 'utf8')).toBe(bytes);
+  });
+
   it('routes as if every provider is eligible when the state path is a directory, and is none when all are off', async () => {
     mkdirSync(statePath, { recursive: true });
     expect(await routeWith(routedRunner(), { DANDELION_STATE_FILE: statePath }, { mode: 'headroom', now: NOW, zone: 'UTC' })).toEqual({ line: 'model-a max claude', routed: true });

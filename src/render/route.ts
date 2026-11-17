@@ -12,6 +12,7 @@ import {
   routeLine,
   seatsDecision,
   usageClass,
+  type Block,
   type ChainSkip,
   type ChainWin,
   type HighDecision,
@@ -32,7 +33,9 @@ export type RouteOutput = { out: string; err: string; code: number };
 
 export type RouteMode = 'headroom' | 'high';
 
-export type RouteRequest = { mode: RouteMode; now: string; zone: string; why?: boolean };
+type Blocks = { blocked?: Block[] };
+
+export type RouteRequest = { mode: RouteMode; now: string; zone: string; why?: boolean } & Blocks;
 
 function assertNever(value: never): never {
   throw new Error(`Unexpected route mode: ${JSON.stringify(value)}`);
@@ -81,14 +84,20 @@ function limitedText(limited: Skipped['limited'], now: string, zone: string): st
   return limited.length > 0 ? `limited: ${limited.map((each) => limitedEntry(each, now, zone)).join(', ')}` : '';
 }
 
+function blockedText(blocked: Block[], zone: string): string {
+  const entries = blocked.map(({ id, until }) => `${id} (hit its limit, back ${clockIn(zone, until)})`);
+  return entries.length > 0 ? `blocked: ${entries.join(', ')}` : '';
+}
+
 function unavailableEntry(id: string, usages: ProviderUsage[]): string {
   if (id !== 'kilo') return id;
   const balance = dollarBalance(usages);
   return balance === 'unavailable' ? 'kilo (balance unavailable)' : `kilo (balance ${balance}; requires dollar balance above $10.00)`;
 }
 
-function skippedText({ limited, tripped, ineligible, unavailable }: Skipped, now: string, zone: string, usages: ProviderUsage[]): string {
+function skippedText({ blocked, limited, tripped, ineligible, unavailable }: Skipped, now: string, zone: string, usages: ProviderUsage[]): string {
   const parts = [
+    blockedText(blocked, zone),
     limitedText(limited, now, zone),
     tripped.length > 0 ? `tripped: ${tripped.map((each) => trippedEntry(each, now, zone)).join(', ')}` : '',
     ineligible.length > 0 ? `ineligible: ${ineligible.join(', ')}` : '',
@@ -106,8 +115,8 @@ function winnerText(winner: ChainWin | undefined): string {
   return `rank ${winner.rank} ${winner.name} on ${winner.id}: gating ${percent(winner.usedPct)} used`;
 }
 
-function skipsText({ skipped, limited }: HighDecision, now: string, zone: string): string {
-  const parts = [skipped.length === 0 ? '' : `skipped: ${skipped.map(skipReason).join('; ')}`, limitedText(limited, now, zone)];
+function skipsText({ skipped, blocked, limited }: HighDecision, now: string, zone: string): string {
+  const parts = [skipped.length === 0 ? '' : `skipped: ${skipped.map(skipReason).join('; ')}`, blockedText(blocked, zone), limitedText(limited, now, zone)];
   return parts.filter((part) => part !== '').join('; ');
 }
 
@@ -116,13 +125,13 @@ function withExplanation(line: string, explanation: string[]): RouteOutput {
   return { out: `${text}\n`, err: '', code: line === NO_ROUTE ? 1 : 0 };
 }
 
-function explainHigh(lines: RouteLines, usages: ProviderUsage[], ineligible: string[], { now, zone }: RouteRequest): RouteOutput {
-  const decision = highDecision(usages, now, ineligible, limitsOf(lines));
+function explainHigh(lines: RouteLines, usages: ProviderUsage[], ineligible: string[], { now, zone, blocked }: RouteRequest): RouteOutput {
+  const decision = highDecision(usages, now, ineligible, limitsOf(lines), blocked);
   return withExplanation(highDecisionLine(lines, decision), [winnerText(decision.winner), skipsText(decision, now, zone)]);
 }
 
-function explainHeadroom(lines: RouteLines, usages: ProviderUsage[], ineligible: string[], { now, zone }: RouteRequest): RouteOutput {
-  const decision = routeDecision(usages, now, nextLocalMidnight(zone, now), ineligible, limitsOf(lines));
+function explainHeadroom(lines: RouteLines, usages: ProviderUsage[], ineligible: string[], { now, zone, blocked }: RouteRequest): RouteOutput {
+  const decision = routeDecision(usages, now, nextLocalMidnight(zone, now), ineligible, limitsOf(lines), blocked);
   return withExplanation(routeDecisionLine(lines, decision), [choiceText(decision, zone, usages), skippedText(decision.skipped, now, zone, usages)]);
 }
 
@@ -137,14 +146,14 @@ function explained(lines: RouteLines, usages: ProviderUsage[], ineligible: strin
   }
 }
 
-function headroomLine(lines: RouteLines, usages: ProviderUsage[], ineligible: string[], { now, zone }: RouteRequest): string {
-  return routeLine(lines, usages, now, nextLocalMidnight(zone, now), ineligible);
+function headroomLine(lines: RouteLines, usages: ProviderUsage[], ineligible: string[], { now, zone, blocked }: RouteRequest): string {
+  return routeLine(lines, usages, now, nextLocalMidnight(zone, now), ineligible, blocked);
 }
 
 function lineFor(lines: RouteLines, usages: ProviderUsage[], ineligible: string[], request: RouteRequest): string {
   switch (request.mode) {
     case 'high':
-      return highRouteLine(lines, usages, request.now, ineligible);
+      return highRouteLine(lines, usages, request.now, ineligible, request.blocked);
     case 'headroom':
       return headroomLine(lines, usages, ineligible, request);
     default:
@@ -162,7 +171,7 @@ export function renderRoutesFault({ path, problem }: RoutesFault): RouteOutput {
   return { out: '', err: `dandelion: routes file ${path}: ${problem}\n`, code: 2 };
 }
 
-export type SnapshotRequest = { now: string; zone: string };
+export type SnapshotRequest = { now: string; zone: string } & Blocks;
 
 function statusFields(usage: ProviderUsage): Record<string, unknown> {
   if (usage.status !== 'ok') return { reason: usage.reason };
@@ -187,10 +196,10 @@ function providerEntry(usage: ProviderUsage, ineligible: string[], now: string):
   };
 }
 
-function routeFields(routes: Routes, usages: ProviderUsage[], ineligible: string[], { now, zone }: SnapshotRequest): Record<string, unknown> {
+function routeFields(routes: Routes, usages: ProviderUsage[], ineligible: string[], { now, zone, blocked }: SnapshotRequest): Record<string, unknown> {
   const { lines, fault } = routes;
   if (fault !== undefined) return { route: null, routeHigh: null, routesError: `${fault.path}: ${fault.problem}` };
-  return { route: routeLine(lines, usages, now, nextLocalMidnight(zone, now), ineligible), routeHigh: highRouteLine(lines, usages, now, ineligible) };
+  return { route: routeLine(lines, usages, now, nextLocalMidnight(zone, now), ineligible, blocked), routeHigh: highRouteLine(lines, usages, now, ineligible, blocked) };
 }
 
 export function renderSnapshot(routes: Routes, usages: ProviderUsage[], ineligible: string[], request: SnapshotRequest): string {
@@ -230,7 +239,7 @@ export function renderWaybar(routes: Routes, usages: ProviderUsage[], ineligible
   })}\n`;
 }
 
-export type SeatsOutputRequest = SeatsRequest & { now: string; zone: string; json: boolean; why: boolean };
+export type SeatsOutputRequest = SeatsRequest & { now: string; zone: string; json: boolean; why: boolean } & Blocks;
 
 function skipText({ text, backAt }: SeatSkip, now: string, zone: string): string {
   return `${text}${backText(backAt, now, zone)}`;
@@ -264,7 +273,7 @@ function seatsText({ seats, accounts }: SeatsDecision, request: SeatsOutputReque
 }
 
 export function renderSeats(lines: RouteLines, usages: ProviderUsage[], ineligible: string[], request: SeatsOutputRequest): RouteOutput {
-  const decision = seatsDecision(lines, usages, request, ineligible, request.now, nextLocalMidnight(request.zone, request.now));
+  const decision = seatsDecision(lines, usages, request, ineligible, request.now, nextLocalMidnight(request.zone, request.now), request.blocked);
   const out = request.json ? seatsJson(decision, request) : seatsText(decision, request);
   return { out, err: '', code: decision.seats.length === 0 ? 1 : 0 };
 }

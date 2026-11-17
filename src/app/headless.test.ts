@@ -1,9 +1,10 @@
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
+import { PassThrough } from 'node:stream';
 import { realHeadlessSpawner, runHeadless, type HeadlessSpawner } from './index.ts';
 import { headlessLaunchOf, parseHeadlessArgs, promptProblem } from './launch.ts';
 import type { CommandRunner, ProbeIo } from '../probes/index.ts';
@@ -99,8 +100,12 @@ function kiloAt(balance: number): CommandRunner['run'] {
   return async (command) => (command === 'kilo' ? { stdout: JSON.stringify({ balance }), stderr: '' } : { stdout: '', stderr: '', failure: 'missing' });
 }
 
-function fakeSpawner(result: number | 'missing' | 'timeout' = 0) {
-  const spawn = vi.fn<HeadlessSpawner['spawn']>(async () => result);
+const ENDED = '2026-10-29T14:05:00.000Z';
+const SPEND = "You've hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 5pm (Europe/London)";
+const LIMIT_RESULT = JSON.stringify({ type: 'result', subtype: 'success', is_error: true, terminal_reason: 'api_error', result: SPEND });
+
+function fakeSpawner(result: number | 'missing' | 'timeout' = 0, output: { stdout?: string; stderr?: string } = {}) {
+  const spawn = vi.fn<HeadlessSpawner['spawn']>(async () => ({ status: result, stdout: '', stderr: '', endedAt: ENDED, ...output }));
   return { spawn, spawner: { spawn } };
 }
 
@@ -165,6 +170,45 @@ describe('runHeadless', () => {
     expect(ok.spawn.mock.calls[0][0]).toMatchObject({ command: 'kilo', args: ['run', '--model', 'vendor/model-k', '--variant', 'max', 'Create ok.txt'], stdin: undefined });
   });
 
+  describe('when the account hits its limit', () => {
+    const blockedFile = () => join(scratch, 'blocked.json');
+    const blocks = () => JSON.parse(readFileSync(blockedFile(), 'utf8'));
+
+    it('blocks a claude-family account until the reset its final result names, and exits 75', async () => {
+      const { spawner } = fakeSpawner(1, { stdout: `${LIMIT_RESULT}\n` });
+      expect(await runHeadless(ioWith(missing), env, seatArgs('model-a high claude-work'), CLOCK, spawner)).toEqual({ err: 'dandelion: claude-work hit its limit; not routed until 2026-10-29T17:00:00.000Z\n', code: 75 });
+      expect(blocks()).toEqual({ 'claude-work': '2026-10-29T17:00:00.000Z' });
+    });
+
+    it('keeps the child code when the run did not hit a limit, and writes nothing', async () => {
+      expect(await runHeadless(ioWith(missing), env, seatArgs('model-a high claude-work'), CLOCK, fakeSpawner(1, { stdout: `${SPEND}\n` }).spawner)).toEqual({ err: '', code: 1 });
+      expect(await runHeadless(ioWith(missing), env, seatArgs('model-x high claude-deepseek'), CLOCK, fakeSpawner(1, { stdout: `${LIMIT_RESULT}\n` }).spawner)).toEqual({ err: '', code: 1 });
+      expect(await runHeadless(ioWith(missing), env, seatArgs('model-a high claude'), CLOCK, fakeSpawner(0, { stdout: `${LIMIT_RESULT}\n` }).spawner)).toEqual({ err: '', code: 0 });
+      expect(existsSync(blockedFile())).toBe(false);
+    });
+
+    it('still exits 75 when the block cannot be saved', async () => {
+      const unwritable = { ...env, DANDELION_STATE_FILE: join(prompt, 'state', 'eligibility.json') };
+      expect(await runHeadless(ioWith(missing), unwritable, seatArgs('model-a high claude'), CLOCK, fakeSpawner(1, { stdout: LIMIT_RESULT }).spawner)).toEqual({ err: 'dandelion: claude hit its limit; not routed until 2026-10-29T17:00:00.000Z\n', code: 75 });
+    });
+
+    it('refuses a blocked --seat with 75 and launches nothing, after the usage checks', async () => {
+      writeFileSync(blockedFile(), JSON.stringify({ 'claude-work': '2026-10-29T17:00:00.000Z' }));
+      const { spawn, spawner } = fakeSpawner();
+      expect(await runHeadless(ioWith(missing), env, seatArgs('model-a high claude-work'), CLOCK, spawner)).toEqual({ err: 'dandelion: claude-work hit its limit; not routed until 2026-10-29T17:00:00.000Z\n', code: 75 });
+      expect(await runHeadless(ioWith(missing), env, ['--headless', '--seat', 'model-a high claude-work', '--cwd', scratch], CLOCK, spawner)).toEqual({ err: 'dandelion: run: --prompt-file is required\n', code: 2 });
+      expect(spawn).not.toHaveBeenCalled();
+      expect(await runHeadless(ioWith(missing), env, seatArgs('model-a high claude-work'), { ...CLOCK, now: '2026-10-29T17:00:00.000Z' }, spawner)).toEqual({ err: '', code: 0 });
+    });
+
+    it('routes the next call around the blocked account', async () => {
+      writeFileSync(blockedFile(), JSON.stringify({ codex: '2026-10-29T17:00:00.000Z' }));
+      const { spawn, spawner } = fakeSpawner();
+      expect(await runHeadless(ioWith(missing), env, ['--headless', '--prompt-file', prompt, '--cwd', scratch, '--max-age', '600'], CLOCK, spawner)).toEqual({ err: 'none\n', code: 1 });
+      expect(spawn).not.toHaveBeenCalled();
+    });
+  });
+
   it.each<[string, () => string[], () => string]>([
     ['a missing --prompt-file', () => ['--headless', '--seat', 'model-a high claude', '--cwd', scratch], () => 'dandelion: run: --prompt-file is required\n'],
     ['an unreadable prompt file', () => ['--headless', '--seat', 'model-a high claude', '--prompt-file', join(scratch, 'nope.md'), '--cwd', scratch], () => `dandelion: run: prompt file ${join(scratch, 'nope.md')} cannot be read\n`],
@@ -204,8 +248,19 @@ describe('realHeadlessSpawner', () => {
     rmSync(scratch, { recursive: true, force: true });
   });
 
-  const node = (script: string, extra: { stdin?: string; timeoutMs?: number; env?: Record<string, string> } = {}) =>
-    realHeadlessSpawner.spawn({ command: process.execPath, args: ['-e', script], env: extra.env ?? {}, cwd: scratch, stdin: extra.stdin, timeoutMs: extra.timeoutMs });
+  const node = async (script: string, extra: { stdin?: string; timeoutMs?: number; env?: Record<string, string> } = {}) =>
+    (await realHeadlessSpawner.spawn({ command: process.execPath, args: ['-e', script], env: extra.env ?? {}, cwd: scratch, stdin: extra.stdin, timeoutMs: extra.timeoutMs })).status;
+
+  const listeners = () => [process.stdout, process.stderr].map((stream) => ['error', 'drain', 'close', 'finish', 'unpipe'].map((event) => stream.listenerCount(event)));
+
+  function swallowed(stream: NodeJS.WriteStream) {
+    const chunks: Buffer[] = [];
+    const write = vi.spyOn(stream, 'write').mockImplementation((chunk: string | Uint8Array) => {
+      chunks.push(Buffer.from(chunk));
+      return true;
+    });
+    return { bytes: () => Buffer.concat(chunks), restore: () => write.mockRestore() };
+  }
 
   it('runs in cwd with the env merged over the process env and resolves the exit code', async () => {
     expect(await node(`process.exit(process.env.PWD === ${JSON.stringify(scratch)} ? 4 : 3)`, { env: { PWD: scratch } })).toBe(4);
@@ -222,7 +277,38 @@ describe('realHeadlessSpawner', () => {
   });
 
   it('resolves missing when the command does not exist', async () => {
-    expect(await realHeadlessSpawner.spawn({ command: 'dandelion-no-such-cli', args: [], env: {}, cwd: scratch })).toBe('missing');
+    expect(await realHeadlessSpawner.spawn({ command: 'dandelion-no-such-cli', args: [], env: {}, cwd: scratch })).toMatchObject({ status: 'missing', stdout: '', stderr: '' });
+  });
+
+  it('passes stdout and stderr through byte for byte, and keeps their text and when the child ended', async () => {
+    const idle = [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]];
+    await vi.waitFor(() => expect(listeners()).toEqual(idle));
+    const [out, err] = [swallowed(process.stdout), swallowed(process.stderr)];
+    try {
+      const script = 'process.stdout.write(Buffer.from([0x68, 0xff, 0x00, 0x0a])); process.stderr.write("oops\\n"); process.stdout.write("{\\"type\\":\\"result\\"}\\n"); process.exitCode = 3';
+      const exit = await realHeadlessSpawner.spawn({ command: process.execPath, args: ['-e', script], env: {}, cwd: scratch });
+      expect(out.bytes()).toEqual(Buffer.concat([Buffer.from([0x68, 0xff, 0x00, 0x0a]), Buffer.from('{"type":"result"}\n')]));
+      expect(err.bytes().toString()).toBe('oops\n');
+      expect(exit).toMatchObject({ status: 3, stdout: 'h\ufffd\u0000\n{"type":"result"}\n', stderr: 'oops\n' });
+      expect(Date.parse(exit.endedAt)).toBeGreaterThan(Date.now() - 60000);
+      expect(listeners()).toEqual(idle);
+    } finally {
+      out.restore();
+      err.restore();
+    }
+  });
+
+  it('keeps only the last MiB of a long output, the final line whole', async () => {
+    const out = swallowed(process.stdout);
+    try {
+      const exit = await realHeadlessSpawner.spawn({ command: process.execPath, args: ['-e', 'for (let i = 0; i < 48; i += 1) process.stdout.write("a".repeat(65536)); process.stdout.write("\\nlast line\\n")'], env: {}, cwd: scratch });
+      expect(out.bytes()).toHaveLength(48 * 65536 + 11);
+      expect(exit.stdout.endsWith('a\nlast line\n')).toBe(true);
+      expect(exit.stdout.length).toBeGreaterThanOrEqual(1024 * 1024);
+      expect(exit.stdout.length).toBeLessThan(2 * 1024 * 1024);
+    } finally {
+      out.restore();
+    }
   });
 
   it('resolves timeout once a child that outlives --timeout has been stopped', async () => {
@@ -230,7 +316,17 @@ describe('realHeadlessSpawner', () => {
   });
 
   describe('with a fake child', () => {
-    const fakeChild = () => Object.assign(new EventEmitter(), { exitCode: null, signalCode: null, kill: vi.fn() });
+    const streams: PassThrough[] = [];
+    const piped = () => {
+      const stream = new PassThrough();
+      streams.push(stream);
+      return stream;
+    };
+    const fakeChild = () => Object.assign(new EventEmitter(), { exitCode: null, signalCode: null, kill: vi.fn(), stdout: piped(), stderr: piped() });
+    afterEach(async () => {
+      streams.splice(0).forEach((stream) => stream.destroy());
+      await new Promise((resolve) => setImmediate(resolve));
+    });
     const counts = () => ['SIGINT', 'SIGTERM', 'SIGHUP'].map((name) => process.listenerCount(name));
 
     it.each<[NodeJS.Signals, number]>([['SIGTERM', 143], ['SIGHUP', 129], ['SIGINT', 130]])('forwards %s to the child and resolves only after it exits with %i', async (signal, status) => {
@@ -245,7 +341,7 @@ describe('realHeadlessSpawner', () => {
       expect(child.kill).toHaveBeenCalledExactlyOnceWith(signal);
       expect(settled).not.toHaveBeenCalled();
       child.emit('close', null, signal);
-      expect(await running).toBe(status);
+      expect((await running).status).toBe(status);
       expect(counts()).toEqual(before);
     });
 
@@ -264,7 +360,7 @@ describe('realHeadlessSpawner', () => {
         expect(child.kill).toHaveBeenLastCalledWith('SIGKILL');
         child.emit('exit', null, 'SIGKILL');
         child.emit('close', null, 'SIGKILL');
-        expect(await running).toBe('timeout');
+        expect((await running).status).toBe('timeout');
         expect(counts()).toEqual(before);
         expect(vi.getTimerCount()).toBe(0);
       } finally {
@@ -279,9 +375,42 @@ describe('realHeadlessSpawner', () => {
         spawnSpy.mockImplementationOnce(() => child);
         const running = realHeadlessSpawner.spawn({ command: 'claude', args: [], env: {}, cwd: scratch, timeoutMs: 1000 });
         child.emit('close', 0, null);
-        expect(await running).toBe(0);
+        expect((await running).status).toBe(0);
         expect(vi.getTimerCount()).toBe(0);
         expect(child.kill).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('stops reading the child stream whose destination fails, so the child sees the broken pipe as before', async () => {
+      const child = fakeChild();
+      spawnSpy.mockImplementationOnce(() => child);
+      const before = listeners();
+      const running = realHeadlessSpawner.spawn({ command: 'claude', args: [], env: {}, cwd: scratch });
+      process.stdout.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+      expect([child.stdout.destroyed, child.stderr.destroyed]).toEqual([true, false]);
+      child.stderr.destroy();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(listeners()).toEqual(before);
+      child.emit('close', 1, null);
+      expect((await running).status).toBe(1);
+    });
+
+    it('stops reading streams a leftover process holds open 5s after the child exits', async () => {
+      vi.useFakeTimers();
+      try {
+        const child = fakeChild();
+        spawnSpy.mockImplementationOnce(() => child);
+        const running = realHeadlessSpawner.spawn({ command: 'claude', args: [], env: {}, cwd: scratch });
+        child.emit('exit', 4, null);
+        await vi.advanceTimersByTimeAsync(4999);
+        expect([child.stdout.destroyed, child.stderr.destroyed]).toEqual([false, false]);
+        await vi.advanceTimersByTimeAsync(1);
+        expect([child.stdout.destroyed, child.stderr.destroyed]).toEqual([true, true]);
+        child.emit('close', 4, null);
+        expect((await running).status).toBe(4);
+        expect(vi.getTimerCount()).toBe(0);
       } finally {
         vi.useRealTimers();
       }

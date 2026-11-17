@@ -8,6 +8,7 @@ import {
   limitsOf,
   nextSortOrder,
   nextLocalMidnight,
+  nextLocalTime,
   notificationEvents,
   notifyThresholds,
   openEligibility,
@@ -25,6 +26,7 @@ import {
   sortSuffix,
   summariseFleet,
   validInstant,
+  type Block,
   type ProviderUsage,
   type RouteLines,
   type StateFile,
@@ -205,7 +207,7 @@ describe('routeLine', () => {
     expect(routeDecision(usages, NOW, MIDNIGHT, ['grok'], {})).toEqual({
       chosen: { rule: 'headroom', id: 'agy', left: 60 },
       rivals: [],
-      skipped: { limited: [], tripped: [{ id: 'claude', label: 'rolling', usedPct: 95 }], ineligible: ['grok'], unavailable: ['claude-work', 'claude-animus', 'claude-deepseek', 'claude-ollama', 'kimi', 'codex', 'codex-animus', 'cursor', 'junie', 'hermes', 'kilo'] }
+      skipped: { blocked: [], limited: [], tripped: [{ id: 'claude', label: 'rolling', usedPct: 95 }], ineligible: ['grok'], unavailable: ['claude-work', 'claude-animus', 'claude-deepseek', 'claude-ollama', 'kimi', 'codex', 'codex-animus', 'cursor', 'junie', 'hermes', 'kilo'] }
     });
     expect(routeLine(LINES, usages, NOW, MIDNIGHT, ['grok'])).toBe('model-c high agy');
   });
@@ -263,6 +265,33 @@ describe('routeLine', () => {
   it('lists an ineligible account at its limit only as ineligible', () => {
     const { limited, ineligible } = routeDecision([usageOf('claude-animus: weekly 80 @-')], NOW, MIDNIGHT, ['claude-animus'], { 'claude-animus': 75 }).skipped;
     expect([limited, ineligible]).toEqual([[], ['claude-animus']]);
+  });
+
+  it('skips a blocked account before evaporation, and lists it as blocked, not unavailable', () => {
+    const block: Block = { id: 'claude-work', until: '2026-09-14T17:00:00.000Z' };
+    const usages = 'claude-work: weekly 98 @2026-09-14T17:00:00.000Z; claude: weekly 30 @-; codex: weekly 40 @-'.split('; ').map(usageOf);
+    expect(routeLine(LINES, usages, NOW, MIDNIGHT, [])).toBe('model-a max claude-work');
+    expect(routeLine(LINES, usages, NOW, MIDNIGHT, [], [block])).toBe('model-a high claude');
+    const { skipped } = routeDecision(usages, NOW, MIDNIGHT, [], {}, [block]);
+    expect(skipped.blocked).toEqual([block]);
+    expect(skipped.unavailable).not.toContain('claude-work');
+  });
+
+  it('lists blocked accounts in dashboard order, drops ids it does not route, and lists a blocked account with routing off only as ineligible', () => {
+    const until = '2026-09-14T17:00:00.000Z';
+    const blocks = [{ id: 'codex', until }, { id: 'nobody', until }, { id: 'claude', until }, { id: 'agy', until }];
+    const { blocked, ineligible, unavailable } = routeDecision([usageOf('codex: weekly 10 @-')], NOW, MIDNIGHT, ['agy'], {}, blocks).skipped;
+    expect(blocked.map(({ id }) => id)).toEqual(['claude', 'codex']);
+    expect(ineligible).toEqual(['agy']);
+    expect(unavailable).not.toContain('claude');
+    expect(unavailable).not.toContain('agy');
+  });
+
+  it('routes none when the only account left is blocked, kilo included', () => {
+    const until = '2026-09-14T17:00:00.000Z';
+    expect(routeOf('claude: weekly 30 @-', [])).toBe('model-a high claude');
+    expect(routeLine(LINES, [usageOf('claude: weekly 30 @-')], NOW, MIDNIGHT, [], [{ id: 'claude', until }])).toBe('none');
+    expect(routeLine(LINES, [kiloOf(14.15)], NOW, MIDNIGHT, [], [{ id: 'kilo', until }])).toBe('none');
   });
 
   it('excludes ok usages with zero windows before any other rule', () => {
@@ -583,6 +612,17 @@ describe('highRouteLine', () => {
     expect(highDecision(usages, NOW, [], { 'claude-animus': 75, kimi: 50 }).limited).toEqual([{ id: 'claude-animus', label: 'session', usedPct: 80, limit: 75, backAt: '2026-09-14T12:00:00.000Z' }]);
   });
 
+  it('skips a blocked account on every rank, and lists only blocked chain accounts that are not ineligible', () => {
+    const until = '2026-09-14T17:00:00.000Z';
+    const usages = 'claude-work: session rolling 0, weekly weekly 0, weekly Fable weekly 0; cursor: total weekly 50'.split('; ').map(usageOf);
+    expect(highRouteLine(LINES, usages, NOW, [])).toBe('model-h1 max claude-work');
+    expect(highRouteLine(LINES, usages, NOW, [], [{ id: 'claude-work', until }])).toBe('model-f cursor');
+    const blocks = [{ id: 'kimi', until }, { id: 'claude-work', until }, { id: 'agy', until }];
+    const decision = highDecision(usages, NOW, ['agy'], {}, blocks);
+    expect(decision.blocked).toEqual([{ id: 'claude-work', until }]);
+    expect(decision.skipped).toEqual([{ rank: 1, name: 'fable', usedPct: undefined }, { rank: 2, name: 'codex', usedPct: undefined }]);
+  });
+
   it('pins the chain entry by entry', () => {
     expect(HIGH_CHAIN).toEqual([
       { rank: 1, name: 'fable', providers: ['claude', 'claude-work', 'claude-animus'], matcher: 'fable' },
@@ -663,7 +703,7 @@ describe('eligibility state', () => {
   ])('resolves the state path: %s', (_case, env, path) => {
     const state = fileWith(undefined);
     openEligibility(env, '/home/u', state.file).toggle('claude');
-    expect(state.reads).toEqual([path, path]);
+    expect(state.reads.filter((read) => !read.endsWith('/blocked.json'))).toEqual([path, path]);
     expect(state.writes.map(([written]) => written)).toEqual([path]);
   });
 
@@ -688,7 +728,7 @@ describe('eligibility state', () => {
     eligibility.toggle('agy');
     expect(state.saved().at(-1)).toEqual({ nope: 1, agy: true, kimi: false, claude: false });
     expect(eligibility.ineligible()).toEqual(['kimi', 'claude']);
-    expect(state.reads).toHaveLength(4);
+    expect(state.reads.filter((read) => read.endsWith('/eligibility.json'))).toHaveLength(4);
   });
 
   it('keeps the state when a write fails, so the next write flips the old state once', () => {
@@ -723,6 +763,115 @@ describe('eligibility state', () => {
     const state = fileWith(undefined);
     openEligibility({}, '/home/u', state.file).toggle('claude');
     expect(state.writes).toEqual([['/home/u/.local/state/dandelion/eligibility.json', '{\n  "claude": false\n}\n']]);
+  });
+});
+
+describe('limit blocks', () => {
+  const NOW = '2026-11-17T14:05:00.000Z';
+  const FIVE = '2026-11-17T17:00:00.000Z';
+  const BLOCKED = '/home/u/.local/state/dandelion/blocked.json';
+
+  function filesWith(texts: Record<string, string>, saves: boolean[] = []) {
+    const writes: [string, string][] = [];
+    const file: StateFile = {
+      read: (path) => {
+        if (!Object.hasOwn(texts, path)) throw new Error(`ENOENT: ${path}`);
+        return texts[path];
+      },
+      replace: (path, bytes) => {
+        writes.push([path, bytes]);
+        const saved = saves.shift() ?? true;
+        if (saved) texts[path] = bytes;
+        return saved;
+      }
+    };
+    return { file, writes, texts, saved: () => JSON.parse(texts[BLOCKED]) };
+  }
+
+  it.each<[string, Record<string, string>, string]>([
+    ['beside DANDELION_STATE_FILE', { DANDELION_STATE_FILE: '/s/e.json', XDG_STATE_HOME: '/xdg' }, '/s/blocked.json'],
+    ['beside a bare DANDELION_STATE_FILE', { DANDELION_STATE_FILE: 'e.json' }, './blocked.json'],
+    ['beside the XDG state file', { XDG_STATE_HOME: '/xdg' }, '/xdg/dandelion/blocked.json'],
+    ['beside the home state file', {}, BLOCKED]
+  ])('keeps blocks in blocked.json %s, as two-space JSON with a trailing newline', (_case, env, path) => {
+    const files = filesWith({});
+    const eligibility = openEligibility(env, '/home/u', files.file);
+    expect(eligibility.block('claude-work', FIVE, NOW)).toBe(true);
+    expect(files.writes).toEqual([[path, `{\n  "claude-work": "${FIVE}"\n}\n`]]);
+    expect(openEligibility(env, '/home/u', files.file).blocked(NOW)).toEqual([{ id: 'claude-work', until: FIVE }]);
+  });
+
+  it.each<[string, string | undefined, Block[]]>([
+    ['a missing file', undefined, []],
+    ['bytes that are not JSON', '{oops', []],
+    ['a JSON array', '["claude"]', []],
+    ['JSON null', 'null', []],
+    [
+      'only times still ahead',
+      `{"claude": "${FIVE}", "codex": "soon", "agy": 5, "kimi": null, "grok": "${NOW}", "cursor": "2026-11-17T14:00:00.000Z", "claude-animus": "2026-11-18T09:00:00+01:00"}`,
+      [{ id: 'claude', until: FIVE }, { id: 'claude-animus', until: '2026-11-18T08:00:00.000Z' }]
+    ]
+  ])('reads %s as the blocks %j', (_case, text, blocks) => {
+    const files = filesWith(text === undefined ? {} : { [BLOCKED]: text });
+    expect(openEligibility({}, '/home/u', files.file).blocked(NOW)).toEqual(blocks);
+  });
+
+  it('lets a block lapse at its time without a write', () => {
+    const eligibility = openEligibility({}, '/home/u', filesWith({ [BLOCKED]: `{"claude": "${FIVE}"}` }).file);
+    expect(eligibility.blocked('2026-11-17T16:59:59.999Z')).toEqual([{ id: 'claude', until: FIVE }]);
+    expect(eligibility.blocked(FIVE)).toEqual([]);
+  });
+
+  it('merges what another process wrote, drops expired blocks and keeps the later time', () => {
+    const files = filesWith({ [BLOCKED]: `{"claude": "2026-11-17T18:20:00.000Z", "claude-animus": "2026-11-17T13:00:00.000Z"}` });
+    const eligibility = openEligibility({}, '/home/u', files.file);
+    files.texts[BLOCKED] = `{"claude": "2026-11-17T18:20:00.000Z", "claude-animus": "2026-11-17T13:00:00.000Z", "codex": "${FIVE}"}`;
+    expect(eligibility.block('claude-work', FIVE, NOW)).toBe(true);
+    expect(files.saved()).toEqual({ claude: '2026-11-17T18:20:00.000Z', codex: FIVE, 'claude-work': FIVE });
+    eligibility.block('claude', '2026-11-17T16:00:00.000Z', NOW);
+    expect(files.saved().claude).toBe('2026-11-17T18:20:00.000Z');
+    eligibility.block('claude', '2026-11-17T19:00:00.000Z', NOW);
+    expect(files.saved().claude).toBe('2026-11-17T19:00:00.000Z');
+    expect(eligibility.blocked(NOW).map(({ id }) => id)).toEqual(['claude', 'codex', 'claude-work']);
+  });
+
+  it('keeps what it held when a write fails, and reload picks up the file', () => {
+    const files = filesWith({ [BLOCKED]: `{"claude": "${FIVE}"}` }, [false]);
+    const eligibility = openEligibility({}, '/home/u', files.file);
+    expect(eligibility.block('claude-work', FIVE, NOW)).toBe(false);
+    expect(eligibility.blocked(NOW)).toEqual([{ id: 'claude', until: FIVE }]);
+    files.texts[BLOCKED] = `{"codex": "${FIVE}"}`;
+    expect(eligibility.blocked(NOW)).toEqual([{ id: 'claude', until: FIVE }]);
+    eligibility.reload();
+    expect(eligibility.blocked(NOW)).toEqual([{ id: 'codex', until: FIVE }]);
+  });
+
+  it('leaves routing toggles alone', () => {
+    const files = filesWith({ '/home/u/.local/state/dandelion/eligibility.json': '{"agy": false}' });
+    const eligibility = openEligibility({}, '/home/u', files.file);
+    eligibility.block('claude-work', FIVE, NOW);
+    expect(eligibility.ineligible()).toEqual(['agy']);
+    expect(files.writes.map(([path]) => path)).toEqual([BLOCKED]);
+  });
+});
+
+describe('nextLocalTime', () => {
+  it.each<[string, string, string, number, number, string]>([
+    ['later today in London in winter', 'Europe/London', '2026-11-17T14:05:00.000Z', 17, 0, '2026-11-17T17:00:00.000Z'],
+    ['tomorrow once today\'s has passed', 'Europe/London', '2026-11-17T19:00:00.000Z', 18, 20, '2026-11-18T18:20:00.000Z'],
+    ['London in summer time', 'Europe/London', '2026-07-01T10:00:00.000Z', 17, 0, '2026-07-01T16:00:00.000Z'],
+    ['New York, when the UTC date is already the next day', 'America/New_York', '2026-11-17T23:00:00.000Z', 17, 0, '2026-11-18T22:00:00.000Z'],
+    ['exactly that time gives the next day', 'Europe/London', '2026-11-17T17:00:00.000Z', 17, 0, '2026-11-18T17:00:00.000Z'],
+    ['1 ms before it', 'UTC', '2026-11-17T16:59:59.999Z', 17, 0, '2026-11-17T17:00:00.000Z'],
+    ['the day the clocks go back', 'Europe/London', '2026-10-24T20:00:00.000Z', 17, 0, '2026-10-25T17:00:00.000Z'],
+    ['the day the clocks go forward', 'Europe/London', '2026-03-28T20:00:00.000Z', 17, 0, '2026-03-29T16:00:00.000Z'],
+    ['midnight, across a month end', 'Etc/GMT-10', '2026-11-30T10:00:00.000Z', 0, 0, '2026-11-30T14:00:00.000Z']
+  ])('%s', (_case, zone, now, hour, minute, at) => {
+    expect(nextLocalTime(zone, now, hour, minute)).toBe(at);
+  });
+
+  it('throws for a zone Intl does not know', () => {
+    expect(() => nextLocalTime('Mars/Olympus', '2026-11-17T14:05:00.000Z', 17, 0)).toThrow(RangeError);
   });
 });
 

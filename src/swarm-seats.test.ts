@@ -236,6 +236,16 @@ describe('seatsDecision skip rules', () => {
     expect(accountOf(decide([rw('codex', 10, 60)], request(1), limited), 'codex').skip).toEqual({ reason: 'limited', text: 'limited at 60% (limit 50%)', backAt: inHours(72) });
   });
 
+  it('skips a blocked account after excluded and ineligible, back when its block ends', () => {
+    const blocks = ['codex', 'agy', 'claude-work'].map((id) => ({ id, until: inHours(5) }));
+    const usages = [rw('codex', 10, 10), rw('agy', 10, 10), rw('claude-work', 10, 10), rw('claude', 10, 10)];
+    const decision = seatsDecision(withSwarm(SHIPPED_SWARM), usages, request(2), ['agy'], NOW, MIDNIGHT, blocks);
+    expect(accountOf(decision, 'codex')).toMatchObject({ target: 0, skip: { reason: 'blocked', text: 'hit its limit', backAt: inHours(5) } });
+    expect(skipOf(decision, 'agy').reason).toBe('ineligible');
+    expect(skipOf(decision, 'claude-work').reason).toBe('excluded');
+    expect(seatLines(decision)).toEqual(['model-a high claude', 'model-a high claude']);
+  });
+
   it('lets --include lift the shipped exclude for one call', () => {
     const lines = withSwarm(SHIPPED_SWARM);
     expect(seatLines(decide([rw('claude-work', 10, 10)], request(2), lines))).toEqual([]);
@@ -443,6 +453,13 @@ describe('renderSeats', () => {
     expect(lines.slice(0, 3)).toEqual(['model-i high codex', '# skip claude: tripped at 83%, back Thu 13:00', '# skip claude-work: unavailable']);
     expect(lines.filter((line) => line.startsWith('# skip '))).toHaveLength(13);
     expect(output([], { why: true }).out.split('\n')[0]).toBe('none');
+  });
+
+  it('says when a blocked account is back, in --why and in the JSON', () => {
+    const blocked = [{ id: 'claude', until: inHours(5) }];
+    expect(output([rw('claude', 10, 10), rw('codex', 10, 10)], { why: true, requested: 1, blocked }).out.split('\n').slice(0, 2)).toEqual(['model-i high codex', '# skip claude: hit its limit, back Thu 15:00']);
+    const claude = JSON.parse(output([rw('claude', 10, 10)], { json: true, blocked }).out).accounts[0];
+    expect(claude.skip).toEqual({ reason: 'blocked', text: 'hit its limit, back Thu 15:00', backAt: inHours(5) });
   });
 
   it('prints the contract JSON on one line, with skip text, backAt and rounded windows', () => {

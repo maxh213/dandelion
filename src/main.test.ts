@@ -1248,7 +1248,7 @@ describe('runIfMain run --headless', () => {
 
   it('launches the seat headless in --cwd and exits with the child code', async () => {
     const { dir, env, prompt } = headlessScratch();
-    const spawn = vi.spyOn(realHeadlessSpawner, 'spawn').mockResolvedValue(6);
+    const spawn = vi.spyOn(realHeadlessSpawner, 'spawn').mockResolvedValue({ status: 6, stdout: '', stderr: '', endedAt: '2026-11-17T14:05:00.000Z' });
     try {
       vi.mocked(runRun).mockClear();
       const { proc, output, errors } = procOf(['node', MAIN, 'run', '--headless', '--seat', 'model-a high claude', '--prompt-file', prompt, '--cwd', dir], true, true, env);
@@ -1263,8 +1263,24 @@ describe('runIfMain run --headless', () => {
     }
   });
 
+  it('exits 75 with one stderr line when the account hit its limit, and blocks it beside the state file', async () => {
+    const { dir, env, prompt } = headlessScratch();
+    const result = JSON.stringify({ type: 'result', is_error: true, result: "You've hit your usage limit · your 5-hour limit resets 6:20pm (Europe/London)" });
+    const spawn = vi.spyOn(realHeadlessSpawner, 'spawn').mockResolvedValue({ status: 1, stdout: `${result}\n`, stderr: '', endedAt: '2026-11-17T19:00:00.000Z' });
+    try {
+      const { proc, output, errors } = procOf(['node', MAIN, 'run', '--headless', '--seat', 'model-a high claude-animus', '--prompt-file', prompt, '--cwd', dir], true, true, env);
+      await runIfMain(MAIN_URL, MAIN, routeIo, proc);
+      expect([output(), errors()]).toEqual(['', 'dandelion: claude-animus hit its limit; not routed until 2026-11-18T18:20:00.000Z\n']);
+      expect(proc.exit).toHaveBeenCalledExactlyOnceWith(75);
+      expect(JSON.parse(readFileSync(join(dir, 'blocked.json'), 'utf8'))).toEqual({ 'claude-animus': '2026-11-18T18:20:00.000Z' });
+    } finally {
+      spawn.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('prints a dandelion: run: line and exits 2 for a usage error', async () => {
-    const spawn = vi.spyOn(realHeadlessSpawner, 'spawn').mockResolvedValue(0);
+    const spawn = vi.spyOn(realHeadlessSpawner, 'spawn').mockResolvedValue({ status: 0, stdout: '', stderr: '', endedAt: '2026-11-17T14:05:00.000Z' });
     const { proc, output, errors } = procOf(['node', MAIN, 'run', '--headless', '--cwd', '.'], true, true);
     await runIfMain(MAIN_URL, MAIN, routeIo, proc);
     expect([output(), errors()]).toEqual(['', 'dandelion: run: --prompt-file is required\n']);

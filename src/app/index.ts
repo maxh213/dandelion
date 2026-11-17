@@ -41,6 +41,7 @@ import {
   renderSnapshot,
   openView,
   swarmOf,
+  type Block,
   type ClaudeStatus,
   type Eligibility,
   type Hidden,
@@ -57,7 +58,8 @@ import {
   type StateFile
 } from '../render/index.ts';
 import { openClipboard, type CommandTry } from './clipboard.ts';
-import { extraArgs, headlessLaunchOf, launchOf, parseHeadlessArgs, promptProblem, type HeadlessArgs, type HeadlessSpawner, type Prompt, type RunSpawner } from './launch.ts';
+import { extraArgs, headlessLaunchOf, launchOf, parseHeadlessArgs, promptProblem, type HeadlessArgs, type HeadlessExit, type HeadlessLaunch, type HeadlessSpawner, type Launch, type Prompt, type RunSpawner } from './launch.ts';
+import { blockedUntil } from './limit-hit.ts';
 import { parseSeatsArgs } from './seats.ts';
 import { startLive, type FixRunner, type Keyboard, type Notifier, type Screen } from './live.ts';
 
@@ -294,6 +296,10 @@ function eligibilityOf(io: ProbeIo, env: Record<string, string | undefined>): El
   return openEligibility(env, io.reader.homeDir(), realStateFile);
 }
 
+function withBlocks<T extends { now: string }>(request: T, eligibility: Eligibility): T & { blocked: Block[] } {
+  return { ...request, blocked: eligibility.blocked(request.now) };
+}
+
 function hiddenOf(io: ProbeIo, env: Record<string, string | undefined>): Hidden {
   return openHidden(env, io.reader.homeDir(), realStateFile);
 }
@@ -343,7 +349,9 @@ async function cachedUsages(io: ProbeIo, env: Record<string, string | undefined>
 export async function runRoute(io: ProbeIo, env: Record<string, string | undefined>, request: CachedRouteRequest): Promise<RouteOutput> {
   const { lines, fault } = routesOf(env);
   if (fault !== undefined) return renderRoutesFault(fault);
-  return renderRoute(lines, await cachedUsages(io, env, request), eligibilityOf(io, env).ineligible(), request);
+  const usages = await cachedUsages(io, env, request);
+  const eligibility = eligibilityOf(io, env);
+  return renderRoute(lines, usages, eligibility.ineligible(), withBlocks(request, eligibility));
 }
 
 export type Clock = { now: string; zone: string };
@@ -354,7 +362,8 @@ export async function runSeats(io: ProbeIo, env: Record<string, string | undefin
   const { lines, fault } = routesOf(env);
   if (fault !== undefined) return renderRoutesFault(fault);
   const usages = await cachedUsages(io, env, { now: clock.now, maxAge: parsed.args.maxAge });
-  return renderSeats(lines, usages, eligibilityOf(io, env).ineligible(), { ...parsed.args, ...clock });
+  const eligibility = eligibilityOf(io, env);
+  return renderSeats(lines, usages, eligibility.ineligible(), withBlocks({ ...parsed.args, ...clock }, eligibility));
 }
 
 type Rendered = (routes: Routes, usages: ProviderUsage[], ineligible: string[], request: SnapshotRequest) => string;
@@ -363,7 +372,8 @@ async function runSnapshot(render: Rendered, io: ProbeIo, env: Record<string, st
   const routes = routesOf(env);
   const usages = await cachedUsages(io, env, request);
   const err = routes.fault === undefined ? '' : renderRoutesFault(routes.fault).err;
-  return { out: render(routes, usages, eligibilityOf(io, env).ineligible(), request), err };
+  const eligibility = eligibilityOf(io, env);
+  return { out: render(routes, usages, eligibility.ineligible(), withBlocks(request, eligibility)), err };
 }
 
 export function runJson(io: ProbeIo, env: Record<string, string | undefined>, request: SnapshotRequest & { maxAge?: number }): Promise<JsonOutput> {
@@ -450,12 +460,14 @@ function launchableKilo(balance: number | undefined): boolean {
 
 async function authorizedRoute(io: ProbeIo, env: Record<string, string | undefined>, request: CachedRouteRequest, routes: Routes, usages: ProviderUsage[]): Promise<RouteOutput> {
   if (routes.fault !== undefined) return renderRoutesFault(routes.fault);
-  const ineligible = eligibilityOf(io, env).ineligible();
-  const routed = renderRoute(routes.lines, usages, ineligible, request);
+  const eligibility = eligibilityOf(io, env);
+  const ineligible = eligibility.ineligible();
+  const blocked = withBlocks(request, eligibility);
+  const routed = renderRoute(routes.lines, usages, ineligible, blocked);
   if (!isKiloLaunch(request, routed)) return routed;
   const balance = await freshKiloBalance(io.runner);
   if (launchableKilo(balance)) return routed;
-  return renderRoute(routes.lines, usages.filter(({ id }) => id !== 'kilo'), ineligible, request);
+  return renderRoute(routes.lines, usages.filter(({ id }) => id !== 'kilo'), ineligible, blocked);
 }
 
 export async function runRun(io: ProbeIo, env: Record<string, string | undefined>, request: CachedRouteRequest, args: string[], spawner: RunSpawner): Promise<RunOutput> {
@@ -468,6 +480,12 @@ export async function runRun(io: ProbeIo, env: Record<string, string | undefined
 
 const HEADLESS_SIGNALS: NodeJS.Signals[] = ['SIGTERM', 'SIGHUP', 'SIGINT'];
 const TIMEOUT_STATUS = 124;
+const LIMIT_STATUS = 75;
+const TAIL_BYTES = 1024 * 1024;
+const STREAM_GRACE_MS = 5000;
+const RELAYS = [process.stdout, process.stderr];
+
+type Tail = { chunks: Buffer[]; bytes: number };
 
 function stdinOf(path: string | undefined): 'ignore' | number {
   return path === undefined ? 'ignore' : openSync(path, 'r');
@@ -501,12 +519,56 @@ function supervised(child: ChildProcess, timeoutMs: number | undefined): Promise
   });
 }
 
+function dropOldest(tail: Tail): void {
+  const [oldest] = tail.chunks;
+  tail.chunks.shift();
+  tail.bytes -= oldest.length;
+}
+
+function keep(tail: Tail, chunk: Buffer): void {
+  tail.chunks.push(chunk);
+  tail.bytes += chunk.length;
+  while (tail.bytes - tail.chunks[0].length >= TAIL_BYTES) dropOldest(tail);
+}
+
+function relayed(from: Readable, to: Writable): Tail {
+  const tail: Tail = { chunks: [], bytes: 0 };
+  const stopReading = () => from.destroy();
+  to.once('error', stopReading);
+  from.once('close', () => {
+    to.off('error', stopReading);
+    from.unpipe(to);
+  });
+  from.on('data', (chunk: Buffer) => keep(tail, chunk));
+  from.pipe(to, { end: false });
+  return tail;
+}
+
+function textOf(tail: Tail): string {
+  return Buffer.concat(tail.chunks).toString('utf8');
+}
+
+function pipedStreams(child: ChildProcess): Readable[] {
+  return [child.stdout, child.stderr].filter((stream): stream is Readable => stream !== null);
+}
+
+function releaseAfterExit(child: ChildProcess, streams: Readable[]): void {
+  child.once('exit', () => {
+    const release = setTimeout(() => streams.forEach((stream) => stream.destroy()), STREAM_GRACE_MS);
+    child.once('close', () => clearTimeout(release));
+  });
+}
+
 export const realHeadlessSpawner: HeadlessSpawner = {
-  spawn({ command, args, env, cwd, stdin, timeoutMs }) {
+  async spawn({ command, args, env, cwd, stdin, timeoutMs }) {
     const input = stdinOf(stdin);
-    const child = spawn(command, args, { cwd, env: { ...process.env, ...env }, stdio: [input, 'inherit', 'inherit'] });
+    const child = spawn(command, args, { cwd, env: { ...process.env, ...env }, stdio: [input, 'pipe', 'pipe'] });
     closeInput(input);
-    return supervised(child, timeoutMs);
+    const streams = pipedStreams(child);
+    const [out, err] = streams.map((stream, index) => relayed(stream, RELAYS[index]));
+    releaseAfterExit(child, streams);
+    const status = await supervised(child, timeoutMs);
+    return { status, stdout: textOf(out), stderr: textOf(err), endedAt: new Date().toISOString() };
   }
 };
 
@@ -566,26 +628,55 @@ async function kiloRefused(io: ProbeIo, plan: HeadlessPlan, line: string): Promi
   return plan.seat !== undefined && line.endsWith(' kilo') && !launchableKilo(await freshKiloBalance(io.runner));
 }
 
-function statusOutput(status: number | 'missing' | 'timeout', command: string): RunOutput {
+function statusOutput(status: HeadlessExit['status'], command: string): RunOutput {
   if (status === 'missing') return missingCommand(command);
   return { err: '', code: status === 'timeout' ? TIMEOUT_STATUS : status };
 }
 
-async function launchHeadless(io: ProbeIo, env: Record<string, string | undefined>, plan: HeadlessPlan, line: string, spawner: HeadlessSpawner): Promise<RunOutput> {
-  const base = launchOf(line, [], env, io.reader.homeDir());
+function accountOf(routeLine: string): string {
+  return routeLine.slice(routeLine.lastIndexOf(' ') + 1);
+}
+
+function limitOutput(account: string, until: string): RunOutput {
+  return { err: `dandelion: ${account} hit its limit; not routed until ${until}\n`, code: LIMIT_STATUS };
+}
+
+function checkedLaunch(base: Launch, plan: HeadlessPlan): HeadlessLaunch | RunOutput {
   const template = swarmOf(plan.lines).headless[base.command];
   if (template === undefined) return usageOutput(`no headless template for ${base.command}`);
   const problem = promptProblem(base.command, template, plan.prompt);
-  if (problem !== undefined) return usageOutput(problem);
-  if (await kiloRefused(io, plan, line)) return KILO_REFUSED;
-  return statusOutput(await spawner.spawn(headlessLaunchOf(base, template, plan.prompt, plan)), base.command);
+  return problem === undefined ? headlessLaunchOf(base, template, plan.prompt, plan) : usageOutput(problem);
+}
+
+type Launching = { io: ProbeIo; plan: HeadlessPlan; line: string; eligibility: Eligibility; clock: Clock };
+
+async function refusal({ io, plan, line, eligibility, clock }: Launching): Promise<RunOutput | undefined> {
+  const block = eligibility.blocked(clock.now).find(({ id }) => id === accountOf(line));
+  if (block !== undefined) return limitOutput(block.id, block.until);
+  return (await kiloRefused(io, plan, line)) ? KILO_REFUSED : undefined;
+}
+
+function exitOutput(exit: HeadlessExit, command: string, { line, eligibility, clock }: Launching): RunOutput {
+  const account = accountOf(line);
+  const until = blockedUntil(account, exit, { now: exit.endedAt, zone: clock.zone });
+  if (until === undefined) return statusOutput(exit.status, command);
+  eligibility.block(account, until, exit.endedAt);
+  return limitOutput(account, until);
+}
+
+async function launchHeadless(launching: Launching, env: Record<string, string | undefined>, spawner: HeadlessSpawner): Promise<RunOutput> {
+  const launch = checkedLaunch(launchOf(launching.line, [], env, launching.io.reader.homeDir()), launching.plan);
+  if ('code' in launch) return launch;
+  const refused = await refusal(launching);
+  return refused ?? exitOutput(await spawner.spawn(launch), launch.command, launching);
 }
 
 export async function runHeadless(io: ProbeIo, env: Record<string, string | undefined>, args: string[], clock: Clock, spawner: HeadlessSpawner): Promise<RunOutput> {
   const prepared = prepareHeadless(env, args);
   if (prepared.output !== undefined) return prepared.output;
-  const line = await headlessLine(io, env, prepared.plan, clock);
-  return typeof line === 'string' ? launchHeadless(io, env, prepared.plan, line, spawner) : line;
+  const { plan } = prepared;
+  const line = await headlessLine(io, env, plan, clock);
+  return typeof line === 'string' ? launchHeadless({ io, plan, line, eligibility: eligibilityOf(io, env), clock }, env, spawner) : line;
 }
 
 export function processZone(): string {

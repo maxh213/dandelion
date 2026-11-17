@@ -142,6 +142,28 @@ describe('renderRoute', () => {
       );
     });
 
+    it('lists a blocked account first, with its local back time, and skips it on both routes', () => {
+      const blocked = [{ id: 'claude-work', until: '2026-09-15T00:00:00.000Z' }];
+      const usages = [usage('claude-work', ['session', 'rolling', 0], ['weekly', 'weekly', 98, SOON]), usage('codex', ['weekly', 'weekly', 30, LATER]), usage('claude', ['session', 'rolling', 92])];
+      const request = { now: NOW, zone: 'Etc/GMT+7', why: true, blocked };
+      expect(renderRoute(LINES, usages, [], { ...request, mode: 'headroom' }).out).toBe(
+        'model-i high codex\nheadroom: codex binding 70% left\nblocked: claude-work (hit its limit, back 17:00); tripped: claude (session 92%); unavailable: claude-animus, claude-deepseek, claude-ollama, agy, kimi, grok, codex-animus, cursor, junie, hermes, kilo (balance unavailable)\n'
+      );
+      expect(renderRoute(LINES, usages, [], { ...request, mode: 'high' }).out).toBe(
+        'model-i xhigh codex\nrank 2 codex on codex: gating 30% used\nskipped: rank 1 fable tripped at 92%; blocked: claude-work (hit its limit, back 17:00)\n'
+      );
+      expect(renderRoute(LINES, [usages[0]], [], { ...request, mode: 'high', why: false })).toEqual({ out: 'none\n', err: '', code: 1 });
+      expect(renderRoute(LINES, [usages[0]], [], { ...request, mode: 'headroom', why: false })).toEqual({ out: 'none\n', err: '', code: 1 });
+      expect(renderRoute(LINES, [usages[0]], [], { ...request, mode: 'headroom', why: false, blocked: [] }).out).toBe('model-a max claude-work\n');
+    });
+
+    it('lists blocked chain accounts on their own line when no rank was skipped', () => {
+      const blocked = [{ id: 'claude-work', until: '2026-09-15T00:00:00.000Z' }];
+      expect(renderRoute(LINES, [usage('claude', ['session', 'rolling', 5])], [], { mode: 'high', now: NOW, zone: 'Etc/GMT+7', why: true, blocked }).out).toBe(
+        'model-h1 max claude\nrank 1 fable on claude: gating 5% used\nblocked: claude-work (hit its limit, back 17:00)\n'
+      );
+    });
+
     it('shows a month and day for a back time six or more days away', () => {
       const far = usage('claude', ['session', 'rolling', 92, '2026-09-25T04:00:00.000Z']);
       expect(why([far], [], 'headroom').out).toContain('tripped: claude (session 92%, back Sep 24 21:00)');
@@ -268,6 +290,13 @@ describe('renderSnapshot', () => {
     expect(text.routeHigh).toBe(renderRoute(SNAPSHOT_LINES, SNAPSHOT_USAGES, [], { mode: 'high', ...request }).out.slice(0, -1));
   });
 
+  it('carries the routes a blocked account is skipped on, as route prints them', () => {
+    const blocked = [{ id: 'claude', until: '2026-09-15T00:00:00.000Z' }];
+    const text = JSON.parse(renderSnapshot(GOOD, SNAPSHOT_USAGES, [], { ...REQUEST, blocked }));
+    expect([text.route, text.routeHigh]).toEqual(['none', 'none']);
+    expect(text.providers[0].eligible).toBe(true);
+  });
+
   it('carries none when nothing routes', () => {
     const text = JSON.parse(renderSnapshot(GOOD, [], [], REQUEST));
     expect([text.route, text.routeHigh]).toEqual(['none', 'none']);
@@ -313,6 +342,10 @@ describe('renderLine', () => {
     expect(renderLine(routes, CLAUDE, ['claude'], request)).toBe('claude 50% → none\n');
   });
 
+  it('routes around a blocked account but keeps it as a segment', () => {
+    expect(renderLine(routes, CLAUDE, [], { ...request, blocked: [{ id: 'claude', until: '2026-09-15T00:00:00.000Z' }] })).toBe('claude 50% → none\n');
+  });
+
   it('ends with none and leaves out the segments when nothing is listed', () => {
     expect(renderLine(routes, [failed, balanceOnly], [], request)).toBe('→ none\n');
   });
@@ -352,6 +385,10 @@ describe('renderWaybar', () => {
     [100, 'critical']
   ])('classes %i%% as %s', (used, expected) => {
     expect(parsed([ok('claude', used)])).toMatchObject({ percentage: used, class: expected });
+  });
+
+  it('routes around a blocked account', () => {
+    expect(JSON.parse(renderWaybar(routes, CLAUDE, [], { ...request, blocked: [{ id: 'claude', until: '2026-09-15T00:00:00.000Z' }] })).text).toBe('none');
   });
 
   it('is calm at 0 with an empty tooltip and none when no provider is listed', () => {

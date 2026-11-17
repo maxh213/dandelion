@@ -124,6 +124,14 @@ describe('runSeats', () => {
     expect(io.run).not.toHaveBeenCalled();
   });
 
+  it('skips an account blocked in blocked.json beside the state file until its time', async () => {
+    writeFileSync(join(scratch, 'blocked.json'), JSON.stringify({ codex: '2026-10-29T17:00:00.000Z' }));
+    expect(await runSeats(failingIo(), env, ['1', '--max-age', '600'], CLOCK)).toEqual({ out: 'none\n', err: '', code: 1 });
+    const { out } = await runSeats(failingIo(), env, ['1', '--json', '--max-age', '600'], CLOCK);
+    expect(JSON.parse(out).accounts.find((account: { id: string }) => account.id === 'codex').skip).toEqual({ reason: 'blocked', text: 'hit its limit, back Thu 17:00', backAt: '2026-10-29T17:00:00.000Z' });
+    expect((await runSeats(failingIo(), env, ['1', '--max-age', '86400'], { ...CLOCK, now: '2026-10-29T17:00:00.000Z' })).out).toBe('model-i high codex\n');
+  });
+
   it('prints plain lines with --why skip lines', async () => {
     const { out, code } = await runSeats(failingIo(), env, ['1', '--why', '--max-age', '600'], CLOCK);
     expect(code).toBe(0);

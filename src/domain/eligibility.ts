@@ -3,8 +3,12 @@ export interface StateFile {
   replace(path: string, text: string): boolean;
 }
 
+export type Block = { id: string; until: string };
+
 export interface Eligibility {
   ineligible(): string[];
+  blocked(now: string): Block[];
+  block(id: string, until: string, now: string): boolean;
   reload(): void;
   toggle(id: string): boolean;
 }
@@ -44,13 +48,47 @@ function toggled(state: State, id: string): State {
   return { ...state, [id]: state[id] === false };
 }
 
+type Blocks = Record<string, string>;
+
+const BLOCKED_FILE = 'blocked.json';
+
+function isInstant(entry: [string, unknown]): entry is [string, string] {
+  return typeof entry[1] === 'string' && !Number.isNaN(Date.parse(entry[1]));
+}
+
+function readBlocks(file: StateFile, path: string): Blocks {
+  return Object.fromEntries(Object.entries(readState(file, path)).filter(isInstant));
+}
+
+function activeBlocks(blocks: Blocks, now: string): [string, string][] {
+  return Object.entries(blocks).filter(([, until]) => Date.parse(until) > Date.parse(now));
+}
+
+function laterOf(held: string | undefined, until: string): string {
+  return Date.parse(String(held)) > Date.parse(until) ? String(held) : until;
+}
+
+function withBlock(blocks: Blocks, id: string, until: string, now: string): Blocks {
+  const active: Blocks = Object.fromEntries(activeBlocks(blocks, now));
+  return { ...active, [id]: laterOf(active[id], until) };
+}
+
 export function openEligibility(env: Record<string, string | undefined>, homeDir: string, file: StateFile): Eligibility {
   const path = statePath(env, homeDir);
-  const held = { state: readState(file, path) };
+  const blockedPath = siblingPath(env, homeDir, BLOCKED_FILE);
+  const held = { state: readState(file, path), blocks: readBlocks(file, blockedPath) };
   return {
     ineligible: () => Object.keys(held.state).filter((id) => held.state[id] === false),
+    blocked: (now) => activeBlocks(held.blocks, now).map(([id, until]) => ({ id, until: new Date(until).toISOString() })),
+    block(id, until, now) {
+      const next = withBlock(readBlocks(file, blockedPath), id, until, now);
+      if (!file.replace(blockedPath, serialized(next))) return false;
+      held.blocks = next;
+      return true;
+    },
     reload() {
       held.state = readState(file, path);
+      held.blocks = readBlocks(file, blockedPath);
     },
     toggle(id) {
       const next = toggled(readState(file, path), id);

@@ -9,6 +9,7 @@ import {
   routeLine,
   sortSuffix,
   summariseFleet,
+  type Block,
   type ClaudeStatus,
   type History,
   type HistorySample,
@@ -70,6 +71,7 @@ export type LiveView = {
   compact?: boolean;
   why?: [string[], string[]];
   ineligible: string[];
+  blocked?: Block[];
   hidden?: string[];
   showHidden?: boolean;
   zone: string;
@@ -262,7 +264,7 @@ function faultAnswer(problem: string): BoxAnswer {
 
 function answerLines(lines: RouteLines, settled: ProviderUsage[], view: LiveView, now: string): [string, string] {
   const midnight = cachedMidnight(view.zone, now);
-  return [routeLine(lines, settled, now, midnight, view.ineligible), highRouteLine(lines, settled, now, view.ineligible)];
+  return [routeLine(lines, settled, now, midnight, view.ineligible, view.blocked), highRouteLine(lines, settled, now, view.ineligible, view.blocked)];
 }
 
 export function currentRouteLines(view: LiveView, now: string): [string, string] | undefined {

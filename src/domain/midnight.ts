@@ -19,3 +19,29 @@ export function nextLocalMidnight(zone: string, now: string): string {
   }, start);
   return new Date(after).toISOString();
 }
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+type WallClock = (ms: number) => number;
+
+function wallClockIn(zone: string): WallClock {
+  const format = new Intl.DateTimeFormat('en-US', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' });
+  return (ms) => {
+    const field = Object.fromEntries(format.formatToParts(new Date(ms)).map((part) => [part.type, Number(part.value)]));
+    return Date.UTC(field.year, field.month - 1, field.day, field.hour, field.minute, field.second);
+  };
+}
+
+function instantAt(wallMs: number, wallAt: WallClock): number {
+  const guess = wallMs - (wallAt(wallMs) - wallMs);
+  return wallMs - (wallAt(guess) - guess);
+}
+
+export function nextLocalTime(zone: string, now: string, hour: number, minute: number): string {
+  const wallAt = wallClockIn(zone);
+  const nowMs = Date.parse(now);
+  const today = new Date(wallAt(nowMs));
+  const wallMs = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate(), hour, minute);
+  const sameDay = instantAt(wallMs, wallAt);
+  return new Date(sameDay > nowMs ? sameDay : instantAt(wallMs + MS_PER_DAY, wallAt)).toISOString();
+}

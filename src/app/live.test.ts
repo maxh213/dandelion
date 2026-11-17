@@ -2330,6 +2330,29 @@ describe('external eligibility changes', () => {
     await session.finished;
   });
 
+  it('routes the boxes, why lines and launches around a block written meanwhile, until its time', async () => {
+    const session = await claudeSession();
+    session.press('c');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.clipboard.copy).toHaveBeenLastCalledWith('model-a high claude');
+    session.disk.text = '{"claude": "2026-09-13T17:00:00.000Z"}';
+    session.press('w');
+    session.press('r');
+    await session.settleRound(1);
+    expect(session.lastFrame().split('\n')[4]).toMatch(/^\| claude-work +\| {2}\| claude-work +\|$/);
+    expect(session.lastFrame()).toContain('blocked: claude (hit its limit, back 17:00)');
+    expect(session.lastFrame()).not.toContain('routing off');
+    session.press('c');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.clipboard.copy).toHaveBeenLastCalledWith('model-a high claude-work');
+    vi.setSystemTime(new Date('2026-09-13T17:00:00.000Z'));
+    session.press('c');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.clipboard.copy).toHaveBeenLastCalledWith('model-a high claude');
+    session.press('q');
+    await session.finished;
+  });
+
   it('treats a corrupt state file read during a round as every provider eligible', async () => {
     const session = await claudeSession();
     session.disk.text = '{"claude": false}';

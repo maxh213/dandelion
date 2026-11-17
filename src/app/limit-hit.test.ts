@@ -1,0 +1,69 @@
+import { describe, it, expect } from 'vitest';
+import { blockedUntil } from './limit-hit.ts';
+
+const AT = { now: '2026-11-17T14:05:00.000Z', zone: 'UTC' };
+const SPEND = "You've hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 5pm (Europe/London)";
+
+function resultLine(result: string, fields: Record<string, unknown> = {}): string {
+  return JSON.stringify({ type: 'result', subtype: 'success', is_error: true, terminal_reason: 'api_error', api_error_status: 429, num_turns: 12, result, ...fields });
+}
+
+function exitOf(stdout: string, status: number | 'missing' | 'timeout' = 1, stderr = '') {
+  return { status, stdout, stderr };
+}
+
+describe('blockedUntil', () => {
+  it.each(['claude', 'claude-work', 'claude-animus'])('blocks %s until the next 5pm in London after a spend-limit result', (account) => {
+    expect(blockedUntil(account, exitOf(`agent chatter\n${resultLine(SPEND)}\n`), AT)).toBe('2026-11-17T17:00:00.000Z');
+  });
+
+  it('reads the final result from stderr when stdout does not end with one', () => {
+    expect(blockedUntil('claude-work', exitOf('', 1, `${resultLine(SPEND)}\n`), AT)).toBe('2026-11-17T17:00:00.000Z');
+    expect(blockedUntil('claude-work', exitOf(`${resultLine('API Error: 500')}\n`, 1, `${resultLine(SPEND)}\n\n`), AT)).toBe('2026-11-17T17:00:00.000Z');
+  });
+
+  it.each<[string, string, string]>([
+    ['the 5-hour limit, after today\'s time has passed', "You've hit your usage limit · your 5-hour limit resets 6:20pm (Europe/London)", '2026-11-18T18:20:00.000Z'],
+    ['a typographic apostrophe and no qualifier', 'You’ve hit your limit · resets 6:20pm (Europe/London)', '2026-11-18T18:20:00.000Z'],
+    ['an organisation limit', "You've hit your org's monthly usage limits · resets 9am (America/New_York)", '2026-11-18T14:00:00.000Z']
+  ])('reads %s', (_case, result, until) => {
+    expect(blockedUntil('claude', exitOf(resultLine(result)), { ...AT, now: '2026-11-17T19:00:00.000Z' })).toBe(until);
+  });
+
+  it('takes the local zone when the reset names none', () => {
+    expect(blockedUntil('claude', exitOf(resultLine("You've hit your weekly limit · resets 5pm")), { ...AT, zone: 'America/New_York' })).toBe('2026-11-17T22:00:00.000Z');
+  });
+
+  it.each<[string, string]>([
+    ['no reset time', "You've hit your individual spend limit · run /usage-credits to ask your admin"],
+    ['a reset without am or pm', "You've hit your limit · resets 17:00 (Europe/London)"],
+    ['an hour past 12', "You've hit your limit · resets 13pm (Europe/London)"],
+    ['a zone Intl does not know', "You've hit your limit · resets 5pm (Mars/Olympus)"]
+  ])('blocks for one hour from the end of the run with %s', (_case, result) => {
+    expect(blockedUntil('claude', exitOf(resultLine(result)), AT)).toBe('2026-11-17T15:05:00.000Z');
+  });
+
+  it.each<[string, string, number | 'missing' | 'timeout']>([
+    ['exit 0', `${resultLine(SPEND)}\n`, 0],
+    ['a timeout', `${resultLine(SPEND)}\n`, 'timeout'],
+    ['a missing CLI', '', 'missing'],
+    ['the sentence as plain text', `${SPEND}\n`, 1],
+    ['the result followed by one more line', `${resultLine(SPEND)}\nbye\n`, 1],
+    ['a result that is not an error', `${resultLine(SPEND, { is_error: false })}\n`, 1],
+    ['an is_error that is only truthy', `${resultLine(SPEND, { is_error: 'true' })}\n`, 1],
+    ['an object that is not a result', `${resultLine(SPEND, { type: 'assistant' })}\n`, 1],
+    ['another error', `${resultLine('API Error: 500 {"type":"error"}')}\n`, 1],
+    ['the sentence in the middle of the result', `${resultLine(`Done. ${SPEND}`)}\n`, 1],
+    ['a first clause without a limit', `${resultLine("You've hit your stride · limit nothing")}\n`, 1],
+    ['a result that is not text', `${resultLine('x', { result: ["You've hit your limit"] })}\n`, 1],
+    ['a JSON array', `[${resultLine(SPEND)}]\n`, 1],
+    ['JSON null', 'null\n', 1],
+    ['nothing at all', '', 1]
+  ])('does not block on %s', (_case, stdout, status) => {
+    expect(blockedUntil('claude-work', exitOf(stdout, status), AT)).toBeUndefined();
+  });
+
+  it.each(['claude-deepseek', 'claude-ollama', 'codex', 'kimi', 'kilo'])('does not read a limit for %s yet', (account) => {
+    expect(blockedUntil(account, exitOf(`${resultLine(SPEND)}\n`), AT)).toBeUndefined();
+  });
+});
