@@ -38,11 +38,20 @@ describe('blockedUntil', () => {
     expect(blockedUntil('grok', exitOf('', 1, "You've reached your usage limit\n"), AT)).toBe('2026-11-17T15:05:00.000Z');
   });
 
+  it('blocks grok for one hour when its JSON output ends with an error event saying it reached its free usage limit', () => {
+    const error = JSON.stringify({ type: 'error', message: GROK });
+    expect(blockedUntil('grok', exitOf(`{"type":"progress"}\n${error}\n`), AT)).toBe('2026-11-17T15:05:00.000Z');
+    expect(blockedUntil('grok', exitOf('', 1, `${error}\n`), AT)).toBe('2026-11-17T15:05:00.000Z');
+  });
+
   it.each<[string, string, string, number]>([
     ['exit 0', '', `Error: ${GROK}\n`, 0],
     ['the sentence mid-line', '', `note: ${GROK}\n`, 1],
     ['another grok error', '', 'Error: connection reset\n', 1],
-    ['the limit followed by one more line', '', `Error: ${GROK}\nbye\n`, 1]
+    ['the limit followed by one more line', '', `Error: ${GROK}\nbye\n`, 1],
+    ['another JSON error event', JSON.stringify({ type: 'error', message: 'connection reset' }), '', 1],
+    ['the limit as a JSON event of another type', JSON.stringify({ type: 'progress', message: GROK }), '', 1],
+    ['a JSON error event with no message', JSON.stringify({ type: 'error', message: 7 }), '', 1]
   ])('does not block grok on %s', (_case, stdout, stderr, status) => {
     expect(blockedUntil('grok', exitOf(stdout, status, stderr), AT)).toBeUndefined();
   });

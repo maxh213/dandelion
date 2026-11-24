@@ -49,9 +49,14 @@ function claudeLimit({ stdout, stderr }: ChildExit): string | undefined {
 
 const GROK_LIMIT = /^(?:Error: )?You['’]ve reached your (?:[^\s.]+ )*usage limit\b/;
 
+function grokErrorMessage(line: string): string | undefined {
+  const value = parsed(line);
+  return isFields(value) && value['type'] === 'error' && typeof value['message'] === 'string' ? value['message'] : undefined;
+}
+
 function grokLimitIn(text: string): string | undefined {
   const line = finalLine(text).trim();
-  return GROK_LIMIT.test(line) ? line : undefined;
+  return [line, grokErrorMessage(line)].find((said) => said !== undefined && GROK_LIMIT.test(said));
 }
 
 function grokLimit({ stdout, stderr }: ChildExit): string | undefined {
