@@ -47,7 +47,18 @@ function claudeLimit({ stdout, stderr }: ChildExit): string | undefined {
   return claudeLimitIn(finalLine(stdout)) ?? claudeLimitIn(finalLine(stderr));
 }
 
-const LIMIT_READERS: Partial<Record<string, LimitReader>> = { claude: claudeLimit, 'claude-work': claudeLimit, 'claude-animus': claudeLimit };
+const GROK_LIMIT = /^(?:Error: )?You['’]ve reached your (?:[^\s.]+ )*usage limit\b/;
+
+function grokLimitIn(text: string): string | undefined {
+  const line = finalLine(text).trim();
+  return GROK_LIMIT.test(line) ? line : undefined;
+}
+
+function grokLimit({ stdout, stderr }: ChildExit): string | undefined {
+  return grokLimitIn(stderr) ?? grokLimitIn(stdout);
+}
+
+const LIMIT_READERS: Partial<Record<string, LimitReader>> = { claude: claudeLimit, 'claude-work': claudeLimit, 'claude-animus': claudeLimit, grok: grokLimit };
 
 function hourLater(now: string): string {
   return new Date(Date.parse(now) + FALLBACK_MS).toISOString();

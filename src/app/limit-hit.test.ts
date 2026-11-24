@@ -30,6 +30,23 @@ describe('blockedUntil', () => {
     expect(blockedUntil('claude', exitOf(resultLine(result)), { ...AT, now: '2026-11-17T19:00:00.000Z' })).toBe(until);
   });
 
+  const GROK = 'You’ve reached your free Grok Build usage limit for now. Get SuperGrok for much higher limits, or try again later: https://grok.com/supergrok?referrer=grok-build';
+
+  it('blocks grok for one hour when its CLI says it reached its free usage limit, on stderr or stdout', () => {
+    expect(blockedUntil('grok', exitOf('Reading the PR…\n', 1, `Error: ${GROK}\n`), AT)).toBe('2026-11-17T15:05:00.000Z');
+    expect(blockedUntil('grok', exitOf(`Reading the PR…${GROK}\n${GROK}\n`), AT)).toBe('2026-11-17T15:05:00.000Z');
+    expect(blockedUntil('grok', exitOf('', 1, "You've reached your usage limit\n"), AT)).toBe('2026-11-17T15:05:00.000Z');
+  });
+
+  it.each<[string, string, string, number]>([
+    ['exit 0', '', `Error: ${GROK}\n`, 0],
+    ['the sentence mid-line', '', `note: ${GROK}\n`, 1],
+    ['another grok error', '', 'Error: connection reset\n', 1],
+    ['the limit followed by one more line', '', `Error: ${GROK}\nbye\n`, 1]
+  ])('does not block grok on %s', (_case, stdout, stderr, status) => {
+    expect(blockedUntil('grok', exitOf(stdout, status, stderr), AT)).toBeUndefined();
+  });
+
   it('takes the local zone when the reset names none', () => {
     expect(blockedUntil('claude', exitOf(resultLine("You've hit your weekly limit · resets 5pm")), { ...AT, zone: 'America/New_York' })).toBe('2026-11-17T22:00:00.000Z');
   });
