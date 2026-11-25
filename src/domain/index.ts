@@ -61,7 +61,7 @@ export {
   type WindowKind
 } from './route.ts';
 
-export { nextLocalMidnight, nextLocalTime } from './midnight.ts';
+export { localInstant, nextLocalMidnight, nextLocalTime } from './midnight.ts';
 
 export { openEligibility, openHidden, openHistory, openView, type Block, type View, type Eligibility, type Hidden, type History, type HistorySample, type Snapshot, type StateFile } from './eligibility.ts';
 

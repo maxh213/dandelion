@@ -1,12 +1,18 @@
-import { nextLocalTime } from '../render/index.ts';
+import { localInstant, nextLocalTime } from '../render/index.ts';
 
 type ChildExit = { status: number | 'missing' | 'timeout'; stdout: string; stderr: string };
 
 type Moment = { now: string; zone: string };
 
+type Window = { kind: string; resetsAt?: string };
+
+type RunEnd = Moment & { windows: Window[] };
+
 type Output = Pick<ChildExit, 'stdout' | 'stderr'>;
 
 type LimitReader = (output: Output) => string | undefined;
+
+type HoldRule = { said: LimitReader; until: (said: string, at: RunEnd) => string };
 
 type ResetClock = { hour: number; minute: number; zone: string };
 
@@ -14,7 +20,9 @@ type Fields = Record<string, unknown>;
 
 const LIMIT_HIT = /^You['’]ve hit your (?:[^\s·]+ )*limits?\b/;
 const RESET_CLOCK = /\bresets (1[0-2]|0?[1-9])(?::([0-5]\d))? ?(am|pm)\b(?: \(([^)]+)\))?/i;
-const FALLBACK_MS = 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
+const HOUR_MS = 60 * MINUTE_MS;
+const FALLBACK_MS = HOUR_MS;
 const NOON = 12;
 
 function finalLine(text: string): string {
@@ -65,15 +73,36 @@ function grokLimit({ stdout, stderr }: Output): string | undefined {
   return grokLimitIn(stderr) ?? grokLimitIn(stdout);
 }
 
-const LIMIT_READERS: Partial<Record<string, LimitReader>> = { claude: claudeLimit, 'claude-work': claudeLimit, 'claude-animus': claudeLimit, grok: grokLimit };
+const CODEX_LIMIT_LINES = /^(?:ERROR: )?(?:Your workspace is out of credits|You['’]ve hit your usage limit)\b.*$/gm;
+const CODEX_TAIL_LINES = 5;
+
+function lastLines(text: string): string {
+  return text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+    .slice(-CODEX_TAIL_LINES)
+    .join('\n');
+}
+
+function codexLimitIn(text: string): string | undefined {
+  return lastLines(text).match(CODEX_LIMIT_LINES)?.at(-1);
+}
+
+function codexLimit({ stdout, stderr }: Output): string | undefined {
+  return codexLimitIn(stderr) ?? codexLimitIn(stdout);
+}
 
 function hourLater(now: string): string {
   return new Date(Date.parse(now) + FALLBACK_MS).toISOString();
 }
 
+function hourOf(hour: string, half: string): number {
+  return (Number(hour) % NOON) + (half.toLowerCase() === 'pm' ? NOON : 0);
+}
+
 function clockOf(match: RegExpExecArray, zone: string): ResetClock {
-  const afternoon = match[3].toLowerCase() === 'pm' ? NOON : 0;
-  return { hour: (Number(match[1]) % NOON) + afternoon, minute: Number(match[2] ?? 0), zone: match[4] ?? zone };
+  return { hour: hourOf(match[1], match[3]), minute: Number(match[2] ?? 0), zone: match[4] ?? zone };
 }
 
 function nextReset({ hour, minute, zone }: ResetClock, now: string): string {
@@ -84,24 +113,88 @@ function nextReset({ hour, minute, zone }: ResetClock, now: string): string {
   }
 }
 
-function untilOf(text: string, at: Moment): string {
-  const match = RESET_CLOCK.exec(text);
+function clockUntil(said: string, at: Moment): string {
+  const match = RESET_CLOCK.exec(said);
   return match === null ? hourLater(at.now) : nextReset(clockOf(match, at.zone), at.now);
 }
+
+const TRY_AGAIN_IN = /\btry again in (?:(\d+) days? ?)?(?:(\d+) hours? ?)?(?:(\d+) minutes?)?/i;
+const SPAN_UNITS_MS = [24 * HOUR_MS, HOUR_MS, MINUTE_MS];
+
+function spanMs([, ...counts]: string[]): number {
+  return counts.reduce((total, count, index) => total + Number(count ?? 0) * SPAN_UNITS_MS[index], 0);
+}
+
+function inUntil(said: string, now: string): string | undefined {
+  const span = spanMs(TRY_AGAIN_IN.exec(said) ?? []);
+  return span === 0 ? undefined : new Date(Date.parse(now) + span).toISOString();
+}
+
+const TRY_AGAIN_AT = /\btry again at (?:([a-z]{3}) (\d{1,2})(?:st|nd|rd|th), (\d{4}) )?(1[0-2]|0?[1-9]):([0-5]\d) ?([ap]m)\b/i;
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
+function datedReset([, month, day, year]: RegExpExecArray, { hour, minute, zone }: ResetClock): string | undefined {
+  const index = MONTHS.indexOf(month.toLowerCase());
+  return index === -1 ? undefined : localInstant(zone, { year: Number(year), month: index, day: Number(day), hour, minute });
+}
+
+function atUntil(said: string, at: Moment): string | undefined {
+  const match = TRY_AGAIN_AT.exec(said);
+  if (match === null) return undefined;
+  const clock = { hour: hourOf(match[4], match[6]), minute: Number(match[5]), zone: at.zone };
+  return match[1] === undefined ? nextReset(clock, at.now) : datedReset(match, clock);
+}
+
+function isAfter(until: string | undefined, now: string): until is string {
+  return Date.parse(String(until)) > Date.parse(now);
+}
+
+function statedUntil(said: string, at: Moment): string | undefined {
+  return [inUntil(said, at.now), atUntil(said, at)].find((until) => isAfter(until, at.now));
+}
+
+function windowUntil({ now, windows }: RunEnd): string | undefined {
+  const resets = windows
+    .filter(({ kind }) => kind === 'rolling')
+    .map(({ resetsAt }) => Date.parse(String(resetsAt)))
+    .filter((reset) => reset > Date.parse(now));
+  return resets.length === 0 ? undefined : new Date(Math.min(...resets)).toISOString();
+}
+
+function codexUntil(said: string, at: RunEnd): string {
+  return statedUntil(said, at) ?? windowUntil(at) ?? hourLater(at.now);
+}
+
+const CLAUDE_HOLD: HoldRule = { said: claudeLimit, until: clockUntil };
+const CODEX_HOLD: HoldRule = { said: codexLimit, until: codexUntil };
+
+const HOLD_RULES: Partial<Record<string, HoldRule>> = {
+  claude: CLAUDE_HOLD,
+  'claude-work': CLAUDE_HOLD,
+  'claude-animus': CLAUDE_HOLD,
+  grok: { said: grokLimit, until: clockUntil },
+  codex: CODEX_HOLD,
+  'codex-animus': CODEX_HOLD
+};
 
 function failed(status: ChildExit['status']): boolean {
   return typeof status === 'number' && status !== 0;
 }
 
-function readUntil(account: string, output: Output, at: Moment): string | undefined {
-  const text = LIMIT_READERS[account]?.(output);
-  return text === undefined ? undefined : untilOf(text, at);
+function heldBy(rule: HoldRule, output: Output, at: RunEnd): string | undefined {
+  const said = rule.said(output);
+  return said === undefined ? undefined : rule.until(said, at);
 }
 
-export function blockedUntil(account: string, exit: ChildExit, at: Moment): string | undefined {
+function readUntil(account: string, output: Output, at: RunEnd): string | undefined {
+  const rule = HOLD_RULES[account];
+  return rule === undefined ? undefined : heldBy(rule, output, at);
+}
+
+export function blockedUntil(account: string, exit: ChildExit, at: RunEnd): string | undefined {
   return failed(exit.status) ? readUntil(account, exit, at) : undefined;
 }
 
 export function reportedUntil(account: string, output: string, at: Moment): string {
-  return readUntil(account, { stdout: output, stderr: '' }, at) ?? hourLater(at.now);
+  return readUntil(account, { stdout: output, stderr: '' }, { ...at, windows: [] }) ?? hourLater(at.now);
 }

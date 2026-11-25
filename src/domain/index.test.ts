@@ -7,6 +7,7 @@ import {
   highRouteLine,
   limitsOf,
   nextSortOrder,
+  localInstant,
   nextLocalMidnight,
   nextLocalTime,
   notificationEvents,
@@ -872,6 +873,17 @@ describe('nextLocalTime', () => {
 
   it('throws for a zone Intl does not know', () => {
     expect(() => nextLocalTime('Mars/Olympus', '2026-11-17T14:05:00.000Z', 17, 0)).toThrow(RangeError);
+  });
+});
+
+describe('localInstant', () => {
+  it.each<[string, string, number, number, number, number, number, string]>([
+    ['London in winter', 'Europe/London', 2026, 10, 27, 2, 5, '2026-11-27T02:05:00.000Z'],
+    ['London in summer time', 'Europe/London', 2026, 6, 3, 21, 36, '2026-07-03T20:36:00.000Z'],
+    ['New York, on the next UTC day', 'America/New_York', 2026, 10, 26, 21, 36, '2026-11-27T02:36:00.000Z'],
+    ['a zone ahead of UTC, on the previous UTC day', 'Etc/GMT-10', 2026, 11, 1, 3, 0, '2026-11-30T17:00:00.000Z']
+  ])('reads a wall-clock date and time in %s', (_case, zone, year, month, day, hour, minute, at) => {
+    expect(localInstant(zone, { year, month, day, hour, minute })).toBe(at);
   });
 });
 

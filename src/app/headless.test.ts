@@ -217,6 +217,23 @@ describe('runHeadless', () => {
       expect(await runHeadless(ioWith(missing), env, seatArgs('model-a high claude-work'), { ...CLOCK, now: '2026-10-29T17:00:00.000Z' }, spawner)).toEqual({ err: '', code: 0 });
     });
 
+    const CREDITS_RUN = 'ERROR: Your workspace is out of credits. Ask your workspace owner to refill in order to continue.\n'.repeat(2) + 'tokens used\n175,593\n';
+
+    it('holds a routed codex account out of credits until the 5-hour reset it was routed on, and exits 75', async () => {
+      const windows = [{ label: 'weekly', kind: 'weekly', usedPct: 10, resetsAt: '2026-11-01T10:00:00.000Z' }, { label: '5h', kind: 'rolling', usedPct: 10, resetsAt: '2026-10-29T18:30:00.000Z' }];
+      const unavailable = (id: string) => ({ id, displayName: id, status: 'unavailable', reason: 'gone', windows: [], fetchedAt: NOW });
+      writeFileSync(join(scratch, 'snapshot.json'), JSON.stringify(IDS.map((id) => (id === 'codex' ? { id, displayName: id, status: 'ok', windows, fetchedAt: NOW } : unavailable(id)))));
+      const { spawn, spawner } = fakeSpawner(1, { stderr: CREDITS_RUN });
+      expect(await runHeadless(ioWith(missing), env, ['--headless', '--prompt-file', prompt, '--cwd', scratch, '--max-age', '600'], CLOCK, spawner)).toEqual({ err: 'dandelion: codex hit its limit; not routed until 2026-10-29T18:30:00.000Z\n', code: 75 });
+      expect(spawn.mock.calls[0][0]).toMatchObject({ command: 'codex' });
+      expect(blocks()).toEqual({ codex: '2026-10-29T18:30:00.000Z' });
+    });
+
+    it('holds a codex --seat out of credits for an hour, since no usage was read for it', async () => {
+      expect(await runHeadless(ioWith(missing), env, seatArgs('model-i high codex-animus'), CLOCK, fakeSpawner(1, { stderr: CREDITS_RUN }).spawner)).toEqual({ err: 'dandelion: codex-animus hit its limit; not routed until 2026-10-29T15:05:00.000Z\n', code: 75 });
+      expect(blocks()).toEqual({ 'codex-animus': '2026-10-29T15:05:00.000Z' });
+    });
+
     it('routes the next call around the blocked account', async () => {
       writeFileSync(blockedFile(), JSON.stringify({ codex: '2026-10-29T17:00:00.000Z' }));
       const { spawn, spawner } = fakeSpawner();

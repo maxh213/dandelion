@@ -45,3 +45,9 @@ export function nextLocalTime(zone: string, now: string, hour: number, minute: n
   const sameDay = instantAt(wallMs, wallAt);
   return new Date(sameDay > nowMs ? sameDay : instantAt(wallMs + MS_PER_DAY, wallAt)).toISOString();
 }
+
+type WallTime = { year: number; month: number; day: number; hour: number; minute: number };
+
+export function localInstant(zone: string, { year, month, day, hour, minute }: WallTime): string {
+  return new Date(instantAt(Date.UTC(year, month, day, hour, minute), wallClockIn(zone))).toISOString();
+}

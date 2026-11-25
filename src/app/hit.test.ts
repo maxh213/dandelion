@@ -9,6 +9,7 @@ import type { ProbeIo } from '../probes/index.ts';
 const CLOCK = { now: '2026-11-25T00:10:00.000Z', zone: 'Europe/London' };
 const HOUR_LATER = '2026-11-25T01:10:00.000Z';
 const GROK_SESSION = '{"type":"error","message":"You’ve reached your free Grok Build usage limit for now. Get SuperGrok for much higher limits, or try again later: https://grok.com/supergrok?referrer=grok-build"}\n';
+const CODEX_CREDITS = 'ERROR: Your workspace is out of credits. Ask your workspace owner to refill in order to continue.\n';
 const CLAUDE_SESSION = `${JSON.stringify({ type: 'result', subtype: 'success', is_error: true, api_error_status: 429, num_turns: 38, result: "You've hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your session limit resets 10pm (Europe/London)" })}\n`;
 
 const io: ProbeIo = {
@@ -70,11 +71,18 @@ describe('runHit', () => {
     expect(blocks()).toEqual({ 'claude-work': '2026-11-25T22:00:00.000Z' });
   });
 
+  it('holds codex until the time its saved session names, with codex\'s own lines after it', () => {
+    const session = saved('09-coder.log', 'ERROR: You’ve hit your usage limit. Try again in 2 hours 5 minutes.\ntokens used\n9,912\n');
+    expect(runHit(io, env, ['codex', '--output', session], CLOCK)).toEqual({ out: 'codex hit its limit; not routed until 2026-11-25T02:15:00.000Z\n', err: '', code: 0 });
+    expect(blocks()).toEqual({ codex: '2026-11-25T02:15:00.000Z' });
+  });
+
   it.each<[string, () => string[]]>([
     ['without --output', () => ['grok']],
     ['with an output file that does not exist', () => ['grok', '--output', join(scratch, 'gone.json')]],
     ['with an output file that is a folder', () => ['grok', '--output', scratch]],
-    ['for an account with no limit reader', () => ['codex', '--output', saved('x.json', CLAUDE_SESSION)]],
+    ['for an account with no limit reader', () => ['kimi', '--output', saved('x.json', CLAUDE_SESSION)]],
+    ['for codex out of credits, which names no time', () => ['codex-animus', '--output', saved('x.log', `${CODEX_CREDITS}tokens used\n175,593\n`)]],
     ['when the output does not end with a limit', () => ['claude', '--output', saved('x.json', `${CLAUDE_SESSION}bye\n`)]]
   ])('holds for one hour %s', (_case, args) => {
     const [account] = args();
