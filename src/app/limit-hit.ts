@@ -4,7 +4,9 @@ type ChildExit = { status: number | 'missing' | 'timeout'; stdout: string; stder
 
 type Moment = { now: string; zone: string };
 
-type LimitReader = (exit: ChildExit) => string | undefined;
+type Output = Pick<ChildExit, 'stdout' | 'stderr'>;
+
+type LimitReader = (output: Output) => string | undefined;
 
 type ResetClock = { hour: number; minute: number; zone: string };
 
@@ -43,7 +45,7 @@ function claudeLimitIn(line: string): string | undefined {
   return isFields(value) && RESULT_CHECKS.every((check) => check(value)) ? String(value['result']) : undefined;
 }
 
-function claudeLimit({ stdout, stderr }: ChildExit): string | undefined {
+function claudeLimit({ stdout, stderr }: Output): string | undefined {
   return claudeLimitIn(finalLine(stdout)) ?? claudeLimitIn(finalLine(stderr));
 }
 
@@ -59,7 +61,7 @@ function grokLimitIn(text: string): string | undefined {
   return [line, grokErrorMessage(line)].find((said) => said !== undefined && GROK_LIMIT.test(said));
 }
 
-function grokLimit({ stdout, stderr }: ChildExit): string | undefined {
+function grokLimit({ stdout, stderr }: Output): string | undefined {
   return grokLimitIn(stderr) ?? grokLimitIn(stdout);
 }
 
@@ -91,7 +93,15 @@ function failed(status: ChildExit['status']): boolean {
   return typeof status === 'number' && status !== 0;
 }
 
-export function blockedUntil(account: string, exit: ChildExit, at: Moment): string | undefined {
-  const text = failed(exit.status) ? LIMIT_READERS[account]?.(exit) : undefined;
+function readUntil(account: string, output: Output, at: Moment): string | undefined {
+  const text = LIMIT_READERS[account]?.(output);
   return text === undefined ? undefined : untilOf(text, at);
+}
+
+export function blockedUntil(account: string, exit: ChildExit, at: Moment): string | undefined {
+  return failed(exit.status) ? readUntil(account, exit, at) : undefined;
+}
+
+export function reportedUntil(account: string, output: string, at: Moment): string {
+  return readUntil(account, { stdout: output, stderr: '' }, at) ?? hourLater(at.now);
 }

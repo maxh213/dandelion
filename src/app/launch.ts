@@ -89,7 +89,7 @@ export type HeadlessArgs = { seat?: string; promptFile: string; cwd: string; tim
 
 type ParsedHeadless = { args: HeadlessArgs; problem?: undefined } | { args?: undefined; problem: string };
 
-const HEADLESS_GRAMMAR = { switches: ['--headless', '--high'], valued: ['--seat', '--prompt-file', '--cwd', '--timeout'] };
+const HEADLESS_GRAMMAR = { switches: ['--headless', '--high'], valued: ['--seat', '--prompt-file', '--cwd', '--timeout'], maxAge: true };
 const REQUIRED = ['--prompt-file', '--cwd'];
 const SEAT = /^\S+( \S+)? (\S+)$/;
 const PROMPT_LIMIT_BYTES = 120000;

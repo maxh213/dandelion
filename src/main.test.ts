@@ -445,6 +445,29 @@ describe('main', () => {
     }
   });
 
+  it('runIfMain --help lists dandelion hit with its description on the next line', async () => {
+    const { proc, output } = procOf(['node', MAIN, '--help'], true, true);
+    await runIfMain(MAIN_URL, MAIN, routeIo, proc);
+    expect(output()).toContain(`\n  dandelion hit <account> [--output <file>]\n${' '.repeat(39)}hold back an account that hit its limit, until the reset <file> names or for an hour\n`);
+  });
+
+  it('runIfMain hit holds the account from the real clock, prints one line on stdout and does not exit', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dandelion-main-hit-'));
+    const output = join(dir, '81-hardener.json');
+    writeFileSync(output, '{"type":"error","message":"You’ve reached your free Grok Build usage limit for now."}\n');
+    const before = Date.now();
+    const hit = procOf(['node', MAIN, 'hit', 'grok', '--output', output], undefined, undefined, { DANDELION_STATE_FILE: join(dir, 'eligibility.json') });
+    await runIfMain(MAIN_URL, MAIN, routeIo, hit.proc);
+    const until = JSON.parse(readFileSync(join(dir, 'blocked.json'), 'utf8')).grok;
+    expect(Date.parse(until) - before).toBeGreaterThanOrEqual(3600000);
+    expect(Date.parse(until) - Date.now()).toBeLessThanOrEqual(3600000);
+    expect([hit.output(), hit.errors(), hit.proc.exit.mock.calls]).toEqual([`grok hit its limit; not routed until ${until}\n`, '', []]);
+    const bad = procOf(['node', MAIN, 'hit', 'groc'], undefined, undefined, { DANDELION_STATE_FILE: join(dir, 'eligibility.json') });
+    await runIfMain(MAIN_URL, MAIN, routeIo, bad.proc);
+    expect([bad.output(), bad.errors(), bad.proc.exit.mock.calls]).toEqual(['', 'dandelion: hit: unknown account groc\n', [[2]]]);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   it.each<[string]>([['--help'], ['-h'], ['help']])('runIfMain %s prints the usage to stdout, exits 0 and runs no probe', async (arg) => {
     const run = vi.fn(async () => ({ stdout: '', stderr: '' }));
     const io: ProbeIo = { ...routeIo, runner: { run } };

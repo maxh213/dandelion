@@ -1,0 +1,104 @@
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, it, expect } from 'vitest';
+import { runHit } from './index.ts';
+import { parseHitArgs } from './hit.ts';
+import type { ProbeIo } from '../probes/index.ts';
+
+const CLOCK = { now: '2026-11-25T00:10:00.000Z', zone: 'Europe/London' };
+const HOUR_LATER = '2026-11-25T01:10:00.000Z';
+const GROK_SESSION = '{"type":"error","message":"You’ve reached your free Grok Build usage limit for now. Get SuperGrok for much higher limits, or try again later: https://grok.com/supergrok?referrer=grok-build"}\n';
+const CLAUDE_SESSION = `${JSON.stringify({ type: 'result', subtype: 'success', is_error: true, api_error_status: 429, num_turns: 38, result: "You've hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your session limit resets 10pm (Europe/London)" })}\n`;
+
+const io: ProbeIo = {
+  runner: { run: async () => { throw new Error('hit never probes'); } },
+  launcher: { launch: async () => undefined },
+  fetcher: { get: async () => ({ failure: 'network' }), post: async () => ({ failure: 'network' }) },
+  reader: { homeDir: () => '/home/tester', read: async () => undefined, isDirectory: async () => false },
+  spawner: { spawn: () => { throw new Error('never spawned'); } }
+};
+
+describe('parseHitArgs', () => {
+  it('reads the account alone, or with the session output file before or after it', () => {
+    expect(parseHitArgs(['grok'])).toEqual({ args: { account: 'grok', output: undefined } });
+    expect(parseHitArgs(['claude-work', '--output', 'runs/81-hardener.json'])).toEqual({ args: { account: 'claude-work', output: 'runs/81-hardener.json' } });
+    expect(parseHitArgs(['--output', 'a.json', 'kilo', '--output', 'b.json'])).toEqual({ args: { account: 'kilo', output: 'b.json' } });
+  });
+
+  it.each<[string[], string]>([
+    [[], 'missing <account>'],
+    [['grok', 'kimi'], 'unexpected argument kimi'],
+    [['groc'], 'unknown account groc'],
+    [[''], 'unknown account '],
+    [['-5'], 'unknown account -5'],
+    [['grok', '--output'], '--output needs a value'],
+    [['grok', '--bogus'], 'unknown option --bogus'],
+    [['grok', '--max-age', '600'], 'unknown option --max-age'],
+    [['--json', 'groc'], 'unknown option --json']
+  ])('rejects %j: %s', (args, problem) => {
+    expect(parseHitArgs(args)).toEqual({ problem });
+  });
+});
+
+describe('runHit', () => {
+  let scratch = '';
+  let env: Record<string, string> = {};
+  const blockedFile = () => join(scratch, 'blocked.json');
+  const blocks = () => JSON.parse(readFileSync(blockedFile(), 'utf8'));
+  const saved = (name: string, text: string) => {
+    writeFileSync(join(scratch, name), text);
+    return join(scratch, name);
+  };
+
+  beforeEach(() => {
+    scratch = realpathSync(mkdtempSync(join(tmpdir(), 'dandelion-hit-')));
+    env = { DANDELION_STATE_FILE: join(scratch, 'eligibility.json') };
+  });
+
+  afterEach(() => {
+    rmSync(scratch, { recursive: true, force: true });
+  });
+
+  it('holds grok for an hour from the JSON error its saved session ends with, and prints the account and the time', () => {
+    expect(runHit(io, env, ['grok', '--output', saved('81-hardener.json', GROK_SESSION)], CLOCK)).toEqual({ out: `grok hit its limit; not routed until ${HOUR_LATER}\n`, err: '', code: 0 });
+    expect(blocks()).toEqual({ grok: HOUR_LATER });
+  });
+
+  it('holds a claude account until the reset its saved session result names, in the zone it names', () => {
+    expect(runHit(io, env, ['claude-work', '--output', saved('07-coder.json', CLAUDE_SESSION)], { ...CLOCK, zone: 'UTC' })).toEqual({ out: 'claude-work hit its limit; not routed until 2026-11-25T22:00:00.000Z\n', err: '', code: 0 });
+    expect(blocks()).toEqual({ 'claude-work': '2026-11-25T22:00:00.000Z' });
+  });
+
+  it.each<[string, () => string[]]>([
+    ['without --output', () => ['grok']],
+    ['with an output file that does not exist', () => ['grok', '--output', join(scratch, 'gone.json')]],
+    ['with an output file that is a folder', () => ['grok', '--output', scratch]],
+    ['for an account with no limit reader', () => ['codex', '--output', saved('x.json', CLAUDE_SESSION)]],
+    ['when the output does not end with a limit', () => ['claude', '--output', saved('x.json', `${CLAUDE_SESSION}bye\n`)]]
+  ])('holds for one hour %s', (_case, args) => {
+    const [account] = args();
+    expect(runHit(io, env, args(), CLOCK)).toEqual({ out: `${account} hit its limit; not routed until ${HOUR_LATER}\n`, err: '', code: 0 });
+    expect(blocks()).toEqual({ [account]: HOUR_LATER });
+  });
+
+  it('keeps a later hold and every other account, drops expired ones, and prints the time the account is held until', () => {
+    writeFileSync(blockedFile(), JSON.stringify({ kimi: '2026-11-25T05:00:00.000Z', grok: '2026-11-25T03:00:00.000Z', codex: '2026-11-24T23:00:00.000Z' }));
+    expect(runHit(io, env, ['grok'], CLOCK).out).toBe('grok hit its limit; not routed until 2026-11-25T03:00:00.000Z\n');
+    expect(blocks()).toEqual({ kimi: '2026-11-25T05:00:00.000Z', grok: '2026-11-25T03:00:00.000Z' });
+    writeFileSync(blockedFile(), JSON.stringify({ kimi: '2026-11-25T05:00:00.000Z', grok: '2026-11-25T00:30:00.000Z' }));
+    expect(runHit(io, env, ['grok'], CLOCK).out).toBe(`grok hit its limit; not routed until ${HOUR_LATER}\n`);
+    expect(blocks()).toEqual({ kimi: '2026-11-25T05:00:00.000Z', grok: HOUR_LATER });
+  });
+
+  it('exits 2 on a usage error and writes nothing', () => {
+    expect(runHit(io, env, ['groc', '--output', saved('x.json', GROK_SESSION)], CLOCK)).toEqual({ out: '', err: 'dandelion: hit: unknown account groc\n', code: 2 });
+    expect(runHit(io, env, [], CLOCK)).toEqual({ out: '', err: 'dandelion: hit: missing <account>\n', code: 2 });
+    expect(() => readFileSync(blockedFile())).toThrow();
+  });
+
+  it('exits 1 when the hold cannot be saved', () => {
+    const unwritable = { DANDELION_STATE_FILE: join(saved('plain-file', ''), 'state', 'eligibility.json') };
+    expect(runHit(io, unwritable, ['grok'], CLOCK)).toEqual({ out: '', err: 'dandelion: hit: cannot save the block for grok\n', code: 1 });
+  });
+});

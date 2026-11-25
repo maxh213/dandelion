@@ -1,6 +1,6 @@
 export type Tokens = { switches: string[]; values: [string, string][]; positionals: string[]; problems: string[]; maxAge?: string };
 
-type Grammar = { switches: readonly string[]; valued: readonly string[] };
+type Grammar = { switches: readonly string[]; valued: readonly string[]; maxAge?: boolean };
 
 const NUMBER = /^-?\d+(\.\d+)?$/;
 
@@ -29,11 +29,15 @@ function takeOther(arg: string, index: number, tokens: Tokens): number {
   return index + 1;
 }
 
+function takeNamed(args: string[], index: number, tokens: Tokens, grammar: Grammar): number {
+  const arg = args[index];
+  return grammar.valued.includes(arg) ? takeValue(args, index, tokens) : takeOther(arg, index, tokens);
+}
+
 function take(args: string[], index: number, tokens: Tokens, grammar: Grammar): number {
   const arg = args[index];
   if (grammar.switches.includes(arg)) return takeSwitch(arg, index, tokens);
-  if (arg === '--max-age') return takeMaxAge(args, index, tokens);
-  return grammar.valued.includes(arg) ? takeValue(args, index, tokens) : takeOther(arg, index, tokens);
+  return grammar.maxAge === true && arg === '--max-age' ? takeMaxAge(args, index, tokens) : takeNamed(args, index, tokens, grammar);
 }
 
 export function tokenize(args: string[], grammar: Grammar): Tokens {

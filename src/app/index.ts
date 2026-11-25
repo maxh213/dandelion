@@ -59,7 +59,8 @@ import {
 } from '../render/index.ts';
 import { openClipboard, type CommandTry } from './clipboard.ts';
 import { extraArgs, headlessLaunchOf, launchOf, parseHeadlessArgs, promptProblem, type HeadlessArgs, type HeadlessExit, type HeadlessLaunch, type HeadlessSpawner, type Launch, type Prompt, type RunSpawner } from './launch.ts';
-import { blockedUntil } from './limit-hit.ts';
+import { parseHitArgs } from './hit.ts';
+import { blockedUntil, reportedUntil } from './limit-hit.ts';
 import { parseSeatsArgs } from './seats.ts';
 import { startLive, type FixRunner, type Keyboard, type Notifier, type Screen } from './live.ts';
 
@@ -364,6 +365,28 @@ export async function runSeats(io: ProbeIo, env: Record<string, string | undefin
   const usages = await cachedUsages(io, env, { now: clock.now, maxAge: parsed.args.maxAge });
   const eligibility = eligibilityOf(io, env);
   return renderSeats(lines, usages, eligibility.ineligible(), withBlocks({ ...parsed.args, ...clock }, eligibility));
+}
+
+function sessionOutput(path: string | undefined): string {
+  try {
+    return path === undefined ? '' : readFileSync(path, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+function heldOutput(eligibility: Eligibility, account: string, now: string): RouteOutput {
+  const held = eligibility.blocked(now).find(({ id }) => id === account) as Block;
+  return { out: `${account} hit its limit; not routed until ${held.until}\n`, err: '', code: 0 };
+}
+
+export function runHit(io: ProbeIo, env: Record<string, string | undefined>, args: string[], clock: Clock): RouteOutput {
+  const parsed = parseHitArgs(args);
+  if (parsed.problem !== undefined) return { out: '', err: `dandelion: hit: ${parsed.problem}\n`, code: 2 };
+  const { account, output } = parsed.args;
+  const eligibility = eligibilityOf(io, env);
+  if (eligibility.block(account, reportedUntil(account, sessionOutput(output), clock), clock.now)) return heldOutput(eligibility, account, clock.now);
+  return { out: '', err: `dandelion: hit: cannot save the block for ${account}\n`, code: 1 };
 }
 
 type Rendered = (routes: Routes, usages: ProviderUsage[], ineligible: string[], request: SnapshotRequest) => string;

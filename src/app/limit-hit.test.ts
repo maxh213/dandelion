@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { blockedUntil } from './limit-hit.ts';
+import { blockedUntil, reportedUntil } from './limit-hit.ts';
 
 const AT = { now: '2026-11-17T14:05:00.000Z', zone: 'UTC' };
 const SPEND = "You've hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 5pm (Europe/London)";
@@ -91,5 +91,33 @@ describe('blockedUntil', () => {
 
   it.each(['claude-deepseek', 'claude-ollama', 'codex', 'kimi', 'kilo'])('does not read a limit for %s yet', (account) => {
     expect(blockedUntil(account, exitOf(`${resultLine(SPEND)}\n`), AT)).toBeUndefined();
+  });
+});
+
+describe('reportedUntil', () => {
+  const CLAUDE_SESSION = JSON.stringify({ type: 'result', subtype: 'success', is_error: true, terminal_reason: 'api_error', api_error_status: 429, num_turns: 38, result: "You've hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your session limit resets 10pm (Europe/London)" });
+  const GROK_SESSION = '{"type":"error","message":"You’ve reached your free Grok Build usage limit for now. Get SuperGrok for much higher limits, or try again later: https://grok.com/supergrok?referrer=grok-build"}\n';
+
+  it.each(['claude', 'claude-work', 'claude-animus'])('holds %s until the reset a saved Claude session result names', (account) => {
+    expect(reportedUntil(account, `${CLAUDE_SESSION}\n`, AT)).toBe('2026-11-17T22:00:00.000Z');
+    expect(reportedUntil(account, CLAUDE_SESSION, { ...AT, now: '2026-11-17T22:30:00.000Z' })).toBe('2026-11-18T22:00:00.000Z');
+  });
+
+  it("holds grok for one hour on the JSON error a saved session ends with, as marestail wrote it for eu-parasol#34's 81-hardener", () => {
+    expect(reportedUntil('grok', GROK_SESSION, AT)).toBe('2026-11-17T15:05:00.000Z');
+    expect(reportedUntil('grok', 'Error: You’ve reached your free Grok Build usage limit for now.\n', AT)).toBe('2026-11-17T15:05:00.000Z');
+  });
+
+  it.each<[string, string, string]>([
+    ['an account with no reader', 'codex', CLAUDE_SESSION],
+    ['a session that ends with another error', 'claude-work', resultLine('API Error: 500')],
+    ['a limit that is not the final line', 'grok', `${GROK_SESSION}bye\n`],
+    ['no session output', 'claude', '']
+  ])('holds for one hour from now with %s', (_case, account, output) => {
+    expect(reportedUntil(account, output, AT)).toBe('2026-11-17T15:05:00.000Z');
+  });
+
+  it('takes the local zone when the reset names none', () => {
+    expect(reportedUntil('claude', resultLine("You've hit your weekly limit · resets 5pm"), { ...AT, zone: 'America/New_York' })).toBe('2026-11-17T22:00:00.000Z');
   });
 });

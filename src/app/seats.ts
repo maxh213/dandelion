@@ -98,7 +98,7 @@ function seatsArgsOf(tokens: Tokens): SeatsArgs {
 }
 
 export function parseSeatsArgs(args: string[]): Parsed {
-  const tokens = tokenize(args, { switches: SWITCHES, valued: VALUED });
+  const tokens = tokenize(args, { switches: SWITCHES, valued: VALUED, maxAge: true });
   const problem = firstProblem(tokens);
   return problem === undefined ? { args: seatsArgsOf(tokens) } : { problem };
 }
