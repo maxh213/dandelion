@@ -34,6 +34,12 @@ Feature: 022 - hand out swarm seats, and launch one seat headless
     that it does not know, a literal `--` included, are usage errors. Without `"stdin": true` the child's stdin is empty
     (`/dev/null`). The child's `PWD` is set to `--cwd`, because some CLIs (kilo) take their working directory from `PWD`. Exit-2
     messages start `dandelion: run: `, except the usual routes file line.
+  - Without `--seat`, a prompt file over 120000 bytes routes only among the accounts whose command has a `headless` template that
+    takes the prompt on stdin or through `{promptFile}`. An account whose command's template puts `{prompt}` in `after`, or whose
+    command has no template, is left out of the usages before routing, as kilo is when its balance is too low, so an unseated long
+    prompt never routes to an inline-template account. When none of the others routes, it prints `none` and exits 1. With
+    `--seat` nothing is re-routed: an inline template still exits 2 with the prompt-too-long line. A prompt of at most 120000
+    bytes routes as before.
 
   Background:
     Given a fixture routes file "F" through DANDELION_ROUTES_FILE with the lines of qa/routes.fixture.json, no `swarm` section
@@ -172,6 +178,7 @@ Feature: 022 - hand out swarm seats, and launch one seat headless
       | timeout                  | a fake claude that sleeps               | --seat "model-a high claude" --prompt-file p --cwd d --timeout 1      | 124  | empty                                                                      |
       | CLI not on PATH          | no claude on PATH                       | --seat "model-a high claude" --prompt-file p --cwd d                  | 127  | "dandelion: claude: command not found"                                     |
       | none                     | nothing routable                        | --prompt-file p --cwd d                                               | 1    | "none"                                                                     |
+      | long prompt, none        | kimi 0/0 only, a {prompt} template, 120001-byte prompt | --prompt-file big --cwd d           | 1    | "none"                                                                     |
       | kilo balance             | kilo profile balance $10                | --seat "vendor/model-k max kilo" --prompt-file p --cwd d              | 1    | "dandelion: kilo balance at or below $10"                                  |
       | missing --prompt-file    |                                         | --seat "model-a high claude" --cwd d                                  | 2    | a "dandelion: run: " line                                                  |
       | unreadable prompt        |                                         | --seat "model-a high claude" --prompt-file nope --cwd d               | 2    | a "dandelion: run: " line                                                  |
@@ -195,6 +202,15 @@ Feature: 022 - hand out swarm seats, and launch one seat headless
     Given claude routable and `run` would launch "model-a high claude"
     When the user runs `dandelion run --headless --prompt-file p --cwd d`
     Then claude runs headless with "model-a high claude"; `--high` and `--max-age` work as for plain `run`
+
+  Scenario: run --headless without --seat routes a long prompt only to an account whose template takes it
+    Given kimi 0/0 and codex 10/10, the template { "before": [], "after": ["-p", "{prompt}"], "stdin": false } for kimi and a stdin
+      template for codex
+    When the user runs `dandelion run --headless --prompt-file big --cwd d --max-age 600` with a 120001-byte prompt file big
+    Then codex runs headless with "model-i high codex" and the prompt file as its stdin, although kimi has the most headroom
+    And with a prompt file of 120000 bytes or fewer the same call launches kimi
+    And `dandelion run --headless --seat "model-d kimi" --prompt-file big --cwd d` still exits 2 with
+      "dandelion: run: prompt too long for kimi; use a stdin or {promptFile} template"
 
   Scenario: run --headless forwards signals while the child runs
     When dandelion receives SIGTERM, SIGHUP or SIGINT while the headless child runs

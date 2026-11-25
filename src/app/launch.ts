@@ -142,9 +142,25 @@ export function parseHeadlessArgs(args: string[]): ParsedHeadless {
   return problem === undefined ? { args: headlessArgsOf(tokens) } : { problem };
 }
 
+function isInline(template: HeadlessTemplate): boolean {
+  return template.after.some((arg) => arg.includes('{prompt}'));
+}
+
+function isLong(prompt: Prompt): boolean {
+  return prompt.bytes > PROMPT_LIMIT_BYTES;
+}
+
 export function promptProblem(command: string, template: HeadlessTemplate, prompt: Prompt): string | undefined {
-  const inline = template.after.some((arg) => arg.includes('{prompt}'));
-  return inline && prompt.bytes > PROMPT_LIMIT_BYTES ? `prompt too long for ${command}; use a stdin or {promptFile} template` : undefined;
+  return isInline(template) && isLong(prompt) ? `prompt too long for ${command}; use a stdin or {promptFile} template` : undefined;
+}
+
+function takesLongPrompt(template: HeadlessTemplate | undefined): boolean {
+  return template !== undefined && !isInline(template);
+}
+
+export function accountsRefusing(prompt: Prompt, headless: Partial<Record<string, HeadlessTemplate>>): string[] {
+  if (!isLong(prompt)) return [];
+  return Object.keys(TARGETS).filter((account) => !takesLongPrompt(headless[TARGETS[account].command]));
 }
 
 function filled(arg: string, prompt: Prompt): string {

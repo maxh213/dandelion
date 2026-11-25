@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { PassThrough } from 'node:stream';
 import { realHeadlessSpawner, runHeadless, type HeadlessSpawner } from './index.ts';
-import { headlessLaunchOf, parseHeadlessArgs, promptProblem } from './launch.ts';
+import { accountsRefusing, headlessLaunchOf, parseHeadlessArgs, promptProblem } from './launch.ts';
 import type { CommandRunner, ProbeIo } from '../probes/index.ts';
 
 const spawnSpy = vi.hoisted(() => vi.fn());
@@ -56,7 +56,7 @@ describe('parseHeadlessArgs', () => {
   });
 });
 
-describe('headlessLaunchOf and promptProblem', () => {
+describe('headlessLaunchOf, promptProblem and accountsRefusing', () => {
   const base = { command: 'codex', args: ['--model', 'model-i', '-c', 'model_reasoning_effort=high'], env: { CODEX_HOME: '/h/.codex-animus' } };
 
   it('builds command, before, model and effort flags, then after with the prompt and its path filled in literally', () => {
@@ -81,6 +81,18 @@ describe('headlessLaunchOf and promptProblem', () => {
     expect(promptProblem('kimi', inline, { ...PROMPT, bytes: 120001 })).toBe('prompt too long for kimi; use a stdin or {promptFile} template');
     expect(promptProblem('kimi', { ...inline, after: ['{promptFile}'] }, { ...PROMPT, bytes: 999999 })).toBeUndefined();
     expect(promptProblem('kimi', TEMPLATE, { ...PROMPT, bytes: 999999 })).toBeUndefined();
+  });
+
+  it('lists the accounts whose command has no stdin or {promptFile} template, only for a prompt over 120000 bytes', () => {
+    const headless = {
+      claude: TEMPLATE,
+      codex: { before: ['exec'], after: ['--yes', '{promptFile}'], stdin: false },
+      grok: { before: [], after: ['--prompt-file', '{promptFile}'], stdin: false },
+      kimi: { before: [], after: ['-p', '{prompt}'], stdin: false },
+      agy: { before: [], after: ['{promptFile}', '{prompt}'], stdin: true }
+    };
+    expect(accountsRefusing({ ...PROMPT, bytes: 120000 }, headless)).toEqual([]);
+    expect(accountsRefusing({ ...PROMPT, bytes: 120001 }, headless)).toEqual(['agy', 'kimi', 'cursor', 'junie', 'hermes', 'kilo']);
   });
 });
 
@@ -119,9 +131,7 @@ describe('runHeadless', () => {
     scratch = realpathSync(mkdtempSync(join(tmpdir(), 'dandelion-headless-')));
     const headless = { claude: TEMPLATE, codex: { before: ['exec'], after: ['-'], stdin: true }, kimi: { before: [], after: ['-p', '{prompt}'], stdin: false }, kilo: { before: ['run'], after: ['{prompt}'], stdin: false } };
     writeFileSync(join(scratch, 'routes.json'), JSON.stringify({ ...JSON.parse(readFileSync(ROUTES_FILE, 'utf8')), headless }));
-    const windows = [{ label: 'session', kind: 'rolling', usedPct: 10, resetsAt: '2026-10-29T13:00:00.000Z' }, { label: 'weekly', kind: 'weekly', usedPct: 10, resetsAt: '2026-11-01T10:00:00.000Z' }];
-    const entries = IDS.map((id) => (id === 'codex' ? { id, displayName: id, status: 'ok', windows, fetchedAt: NOW } : { id, displayName: id, status: 'unavailable', reason: 'gone', windows: [], fetchedAt: NOW }));
-    writeFileSync(join(scratch, 'snapshot.json'), JSON.stringify(entries));
+    snapshotWith({ codex: 10 });
     prompt = join(scratch, 'prompt.md');
     writeFileSync(prompt, 'Create ok.txt');
     env = { DANDELION_ROUTES_FILE: join(scratch, 'routes.json'), DANDELION_STATE_FILE: join(scratch, 'eligibility.json'), DANDELION_CLAUDE_DEEPSEEK_CONFIG_DIR: '/cfg/deepseek' };
@@ -132,6 +142,12 @@ describe('runHeadless', () => {
   });
 
   const seatArgs = (seat: string, ...rest: string[]) => ['--headless', '--seat', seat, '--prompt-file', prompt, '--cwd', scratch, ...rest];
+
+  function snapshotWith(used: Record<string, number>) {
+    const windowsAt = (usedPct: number) => [{ label: 'session', kind: 'rolling', usedPct, resetsAt: '2026-10-29T13:00:00.000Z' }, { label: 'weekly', kind: 'weekly', usedPct, resetsAt: '2026-11-01T10:00:00.000Z' }];
+    const entries = IDS.map((id) => (id in used ? { id, displayName: id, status: 'ok', windows: windowsAt(used[id]), fetchedAt: NOW } : { id, displayName: id, status: 'unavailable', reason: 'gone', windows: [], fetchedAt: NOW }));
+    writeFileSync(join(scratch, 'snapshot.json'), JSON.stringify(entries));
+  }
 
   it('launches the seat as given, without probing, and exits with the child code', async () => {
     const { spawn, spawner } = fakeSpawner(3);
@@ -229,6 +245,30 @@ describe('runHeadless', () => {
     const { spawn, spawner } = fakeSpawner();
     expect(await runHeadless(ioWith(missing), env, seatArgs('model-d kimi'), CLOCK, spawner)).toEqual({ err: 'dandelion: run: prompt too long for kimi; use a stdin or {promptFile} template\n', code: 2 });
     expect(spawn).not.toHaveBeenCalled();
+  });
+
+  describe('without --seat, with a prompt over 120000 bytes', () => {
+    const routedArgs = (...rest: string[]) => ['--headless', '--prompt-file', prompt, '--cwd', scratch, '--max-age', '600', ...rest];
+
+    it('routes around kimi, which has the most headroom, to an account whose template takes it', async () => {
+      snapshotWith({ kimi: 0, codex: 10 });
+      const short = fakeSpawner();
+      expect(await runHeadless(ioWith(missing), env, routedArgs(), CLOCK, short.spawner)).toEqual({ err: '', code: 0 });
+      expect(short.spawn.mock.calls[0][0]).toMatchObject({ command: 'kimi', args: ['--model', 'model-d', '-p', 'Create ok.txt'] });
+      writeFileSync(prompt, 'a'.repeat(120001));
+      const long = fakeSpawner();
+      expect(await runHeadless(ioWith(missing), env, routedArgs(), CLOCK, long.spawner)).toEqual({ err: '', code: 0 });
+      expect(long.spawn).toHaveBeenCalledOnce();
+      expect(long.spawn.mock.calls[0][0]).toMatchObject({ command: 'codex', args: ['exec', '--model', 'model-i', '-c', 'model_reasoning_effort=high', '-'], stdin: prompt });
+    });
+
+    it.each([[[]], [['--high']]])('prints none and exits 1 when only inline-template or template-less accounts route, %j', async (extra) => {
+      snapshotWith({ kimi: 0, agy: 0 });
+      writeFileSync(prompt, 'a'.repeat(120001));
+      const { spawn, spawner } = fakeSpawner();
+      expect(await runHeadless(ioWith(missing), env, routedArgs(...extra), CLOCK, spawner)).toEqual({ err: 'none\n', code: 1 });
+      expect(spawn).not.toHaveBeenCalled();
+    });
   });
 
   it('exits 2 with the routes file fault for a bad routes.json', async () => {

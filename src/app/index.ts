@@ -58,7 +58,7 @@ import {
   type StateFile
 } from '../render/index.ts';
 import { openClipboard, type CommandTry } from './clipboard.ts';
-import { extraArgs, headlessLaunchOf, launchOf, parseHeadlessArgs, promptProblem, type HeadlessArgs, type HeadlessExit, type HeadlessLaunch, type HeadlessSpawner, type Launch, type Prompt, type RunSpawner } from './launch.ts';
+import { accountsRefusing, extraArgs, headlessLaunchOf, launchOf, parseHeadlessArgs, promptProblem, type HeadlessArgs, type HeadlessExit, type HeadlessLaunch, type HeadlessSpawner, type Launch, type Prompt, type RunSpawner } from './launch.ts';
 import { parseHitArgs } from './hit.ts';
 import { blockedUntil, reportedUntil } from './limit-hit.ts';
 import { parseSeatsArgs } from './seats.ts';
@@ -643,7 +643,9 @@ function prepareHeadless(env: Record<string, string | undefined>, args: string[]
 async function headlessLine(io: ProbeIo, env: Record<string, string | undefined>, plan: HeadlessPlan, clock: Clock): Promise<string | RunOutput> {
   if (plan.seat !== undefined) return plan.seat;
   const request: CachedRouteRequest = { mode: plan.high ? 'high' : 'headroom', ...clock, maxAge: plan.maxAge };
-  const routed = await authorizedRoute(io, env, request, { lines: plan.lines }, await cachedUsages(io, env, request));
+  const refusing = accountsRefusing(plan.prompt, swarmOf(plan.lines).headless);
+  const usages = (await cachedUsages(io, env, request)).filter(({ id }) => !refusing.includes(id));
+  const routed = await authorizedRoute(io, env, request, { lines: plan.lines }, usages);
   return routed.code === 0 ? routed.out.trimEnd() : NOT_ROUTED;
 }
 
