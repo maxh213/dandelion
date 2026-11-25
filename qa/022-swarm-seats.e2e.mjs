@@ -238,6 +238,29 @@ async function headlessLaunch(ctx) {
   }
 }
 
+async function longPromptRouting(ctx) {
+  const repo = await tempDir();
+  const short = join(await tempDir(), 'short.md');
+  const long = join(await tempDir(), 'long.md');
+  await writeFile(short, PROMPT);
+  await writeFile(long, 'a'.repeat(120001));
+  const routes = await routesWith({ headless: { codex: { before: ['exec'], after: ['-'], stdin: true }, kimi: { before: [], after: ['-p', '{prompt}'], stdin: false } } });
+  const state = await stateWith({ kimi: windowsOf(0, 0), codex: windowsOf(10, 10) });
+  const routed = (prompt) => dandelion(['run', '--headless', '--prompt-file', prompt, '--cwd', repo, '--max-age', '600'], { routes, state, bin: ctx.cliBin });
+  const toKimi = await routed(short);
+  assert.deepEqual(toKimi, { stdout: '', stderr: 'dandelion: kimi: command not found\n', status: 127 }, describe('run --headless with a short prompt', toKimi));
+  const toCodex = await routed(long);
+  assert.deepEqual(toCodex, { stdout: 'fake stdout\n', stderr: 'fake stderr\n', status: 7 }, describe('run --headless with a long prompt', toCodex));
+  const seen = JSON.parse(await readFile(join(repo, 'seen.json'), 'utf8'));
+  assert.equal(seen.me, 'codex');
+  assert.equal(seen.stdin.length, 120001);
+  const seated = await dandelion(['run', '--headless', '--seat', 'model-d kimi', '--prompt-file', long, '--cwd', repo], { routes, state, bin: ctx.cliBin });
+  assert.deepEqual(seated, { stdout: '', stderr: 'dandelion: run: prompt too long for kimi; use a stdin or {promptFile} template\n', status: 2 }, describe('run --headless --seat kimi with a long prompt', seated));
+  const kimiOnly = await stateWith({ kimi: windowsOf(0, 0), agy: windowsOf(0, 0) });
+  const none = await dandelion(['run', '--headless', '--prompt-file', long, '--cwd', repo, '--max-age', '600'], { routes, state: kimiOnly, bin: ctx.cliBin });
+  assert.deepEqual(none, { stdout: '', stderr: 'none\n', status: 1 }, describe('run --headless with a long prompt and only kimi and agy routable', none));
+}
+
 async function assertNoQaProcessLeft() {
   const entries = await readdir('/proc');
   for (const entry of entries.filter((name) => /^\d+$/.test(name) && Number(name) !== process.pid)) {
@@ -256,6 +279,7 @@ export default async function () {
     await exitCodes(ctx);
     await jsonDispatch(ctx);
     await headlessLaunch(ctx);
+    await longPromptRouting(ctx);
   } finally {
     await Promise.all(temps.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   }
