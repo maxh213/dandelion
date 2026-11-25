@@ -1,8 +1,9 @@
 Feature: 023 - block an account that hit its limit, and route around it
 
   Assumptions (the task is silent here):
-  - Only `claude`, `claude-work` and `claude-animus` are recognised. `claude-deepseek` and `claude-ollama` run the claude CLI
-    against other vendors, so their errors are not Anthropic limits and they are never blocked by this slice.
+  - Claude Code's limit is recognised on `claude`, `claude-work` and `claude-animus`, grok's on `grok`, and codex's on `codex` and
+    `codex-animus` (see the codex scenarios at the end). `claude-deepseek` and `claude-ollama` run the claude CLI against other
+    vendors, so their errors are not Anthropic limits and they are never blocked by this slice.
   - The final result is the last non-empty line of the child's stdout; when that is not a limit hit, the last non-empty line of
     its stderr. It must parse as a JSON object with `type` "result", `is_error` true and a `result` string whose first clause (the
     text before the first ` · `) is "You've hit your", any words, then "limit" or "limits". A typographic apostrophe counts too.
@@ -17,6 +18,14 @@ Feature: 023 - block an account that hit its limit, and route around it
   - Blocks are read when a command starts. The live dashboard re-reads them whenever it re-reads the eligibility state file.
   - The `back` time of `route --why` is the local clock time `HH:MM`, since a block ends within a day; seats keeps its own
     `t` reset format through `backAt`.
+  - A codex line is a limit when, trimmed, it starts with "Your workspace is out of credits" or "You've hit your usage limit"
+    (either apostrophe), alone or after "ERROR: ", and is among the last five non-empty lines of the child's stderr, else of its
+    stdout, because codex prints "tokens used" and a count after its error. The last such line counts.
+  - codex's time is "try again in <n> day(s)/hour(s)/minute(s)", counted from when the run ended, or "try again at <h>:<mm> AM|PM",
+    optionally with "<Mon> <d>st|nd|rd|th, <yyyy> " before the time, read in the local zone (TZ), the zone codex itself prints in.
+    A named time that is not after the run ended is ignored. With no time, the block ends at the soonest reset after the run
+    ended among the rolling windows (codex's 5h) of the usages the run was routed on, else one hour after the run ended. A
+    `--seat` reads no usage, and neither does `dandelion hit`, so both hold for the hour when codex names no time.
 
   Background:
     Given a fixture routes file through DANDELION_ROUTES_FILE with the lines of qa/routes.fixture.json and a claude headless template
@@ -104,3 +113,48 @@ Feature: 023 - block an account that hit its limit, and route around it
     Then `run --headless` passes the child's stdout and stderr through byte for byte, exits with its code, 124 on --timeout,
       127 when the CLI is missing, and forwards SIGTERM, SIGHUP and SIGINT as before
     And a process the child left holding its stdout open delays dandelion's exit by at most 5s after the child exits
+
+  Scenario: A codex workspace out of credits is held until the 5h window it was routed on resets, as on 2026-11-25
+    Given claude-work is unavailable and codex's 5h window resets at 21:36:54 UTC, so `route` picks "model-i high codex"
+    And the fake codex exits 1 at 16:49 UTC on 2026-11-25 with this stderr
+      """
+      ERROR: Your workspace is out of credits. Ask your workspace owner to refill in order to continue.
+      ERROR: Your workspace is out of credits. Ask your workspace owner to refill in order to continue.
+      tokens used
+      175,593
+      """
+    When the user runs `dandelion run --headless --prompt-file p --cwd d`
+    Then stderr ends with "dandelion: codex hit its limit; not routed until 2026-11-25T21:36:54.000Z"
+    And the exit code is 75, and blocked.json maps "codex" to "2026-11-25T21:36:54.000Z"
+    And calling again routes elsewhere, or prints "none"
+
+  Scenario Outline: When a codex block ends
+    Given a run on codex ends at 16:49 UTC on 2026-11-25, with TZ=Europe/London, and "<said>" among its last five lines
+    And the usages it was routed on give codex <windows>
+    Then the block ends at <until>
+
+    Examples:
+      | said                                                                                       | windows                            | until                    |
+      | ERROR: Your workspace is out of credits. Add credits to continue.                          | a 5h window resetting at 21:36:54  | 2026-11-25T21:36:54.000Z |
+      | ERROR: Your workspace is out of credits. Add credits to continue.                          | no windows (a --seat)              | 2026-11-25T17:49:00.000Z |
+      | ERROR: Your workspace is out of credits. Add credits to continue.                          | a 5h window that reset at 16:30    | 2026-11-25T17:49:00.000Z |
+      | ERROR: You've hit your usage limit. Upgrade to Pro (…) or try again in 4 hours 32 minutes. | a 5h window resetting at 21:36:54  | 2026-11-25T21:21:00.000Z |
+      | ERROR: You've hit your usage limit. To get more access now, … or try again at 9:36 PM.      | no windows (a --seat)              | 2026-11-25T21:36:00.000Z |
+      | ERROR: You've hit your usage limit. Visit … or try again at Nov 27th, 2026 2:05 AM.          | no windows (a --seat)              | 2026-11-27T02:05:00.000Z |
+      | ERROR: You've hit your usage limit for GPT-5.5-Codex. Switch to another model now, or try again at 11:15 AM. | no windows (a --seat) | 2026-11-26T11:15:00.000Z |
+      | ERROR: You've hit your usage limit. Try again later.                                       | a 5h window resetting at 21:36:54  | 2026-11-25T21:36:54.000Z |
+      | ERROR: You've hit your usage limit. Try again at Nov 24th, 2026 9:36 PM.                   | no windows (a --seat)              | 2026-11-25T17:49:00.000Z |
+
+  Scenario Outline: Only codex's own error near the end of a failed codex run counts
+    Given the fake codex prints <output> and exits <code>
+    When the user runs `dandelion run --headless --seat "model-i high codex" --prompt-file p --cwd d`
+    Then the exit code is <exit> and blocked.json is <blocked>
+
+    Examples:
+      | output                                                                     | code | exit | blocked   |
+      | the out-of-credits lines, then "tokens used" and a count, on stderr        | 1    | 75   | written   |
+      | the out-of-credits lines on stdout, stderr empty                           | 1    | 75   | written   |
+      | the out-of-credits lines, then "tokens used" and a count                   | 0    | 0    | untouched |
+      | "note: Your workspace is out of credits." mid-line                         | 1    | 1    | untouched |
+      | the out-of-credits line, then five more lines                              | 1    | 1    | untouched |
+      | "ERROR: stream disconnected before completion"                             | 1    | 1    | untouched |

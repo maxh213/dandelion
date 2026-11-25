@@ -11,10 +11,15 @@ const rootDir = join(dirname(fileURLToPath(import.meta.url)), '..');
 const MAIN = join(rootDir, 'src', 'main.ts');
 const PREFIX = 'dandelion-qa-023-';
 const OUTER_TIMEOUT_MS = 60000;
-const HOUR_MS = 3600000;
+const MINUTE_MS = 60000;
+const HOUR_MS = 60 * MINUTE_MS;
 const IDS = ['claude', 'claude-work', 'claude-animus', 'claude-deepseek', 'claude-ollama', 'agy', 'kimi', 'grok', 'codex', 'codex-animus', 'cursor', 'junie', 'hermes', 'kilo'];
 const SPEND = "You've hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 5pm (Europe/London)";
 const LIMIT_LINE = /^dandelion: claude-work hit its limit; not routed until (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00\.000Z)\n$/;
+const CODEX_LIMIT_LINE = /^dandelion: codex hit its limit; not routed until (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\n$/;
+const CREDITS = 'ERROR: Your workspace is out of credits. Ask your workspace owner to refill in order to continue.';
+const CREDITS_TAIL = `${CREDITS}\n${CREDITS}\ntokens used\n175,593\n`;
+const USAGE_TAIL = 'ERROR: You’ve hit your usage limit. To get more access now, send a request to your admin or try again in 2 hours 5 minutes.\ntokens used\n9,912\n';
 
 const FAKE_CLI = `#!/usr/bin/env node
 const fs = require('node:fs'), path = require('node:path'), { spawn } = require('node:child_process');
@@ -34,7 +39,9 @@ const outputs = {
   plain: [SPEND + '\\n', '', 1],
   trailing: [result(SPEND, true) + '\\nbye\\n', '', 1],
   'not-error': [result(SPEND, false) + '\\n', '', 1],
-  zero: [result(SPEND, true) + '\\n', '', 0]
+  zero: [result(SPEND, true) + '\\n', '', 0],
+  credits: ['', ${JSON.stringify(CREDITS_TAIL)}, 1],
+  usage: ['', ${JSON.stringify(USAGE_TAIL)}, 1]
 };
 const [out, err, code] = outputs[mode] || ['fake stdout\\n', 'fake stderr\\n', 7];
 process.stdout.write(out);
@@ -76,10 +83,9 @@ async function routesFile() {
   return file;
 }
 
-async function stateDir() {
+async function stateDir(usages = { 'claude-work': weekly(0), codex: weekly(50) }) {
   const dir = await tempDir();
   const fetchedAt = new Date().toISOString();
-  const usages = { 'claude-work': weekly(0), codex: weekly(50) };
   await writeFile(join(dir, 'snapshot.json'), JSON.stringify(IDS.map((id) => (usages[id] === undefined
     ? { id, displayName: id, status: 'unavailable', reason: 'qa', windows: [], fetchedAt }
     : { id, displayName: id, status: 'ok', windows: usages[id], fetchedAt }))));
@@ -211,6 +217,35 @@ async function leftoverProcessDoesNotHoldItOpen(ctx) {
   assert.ok(took >= 4500 && took < 8500, `dandelion took ${took}ms to give up on the open pipe`);
 }
 
+async function codexSeatIsHeldForTheTimeItNames(ctx) {
+  for (const [mode, tail, heldMs] of [['credits', CREDITS_TAIL, HOUR_MS], ['usage', USAGE_TAIL, 125 * MINUTE_MS]]) {
+    const state = await stateDir();
+    const repo = await tempDir();
+    const started = Date.now();
+    const hit = await dandelion(headless(await promptFile(mode), repo, '--seat', 'model-i high codex'), { ...ctx, state });
+    const ended = Date.now();
+    assert.equal(hit.status, 75, describe(`a codex ${mode} run`, hit));
+    assert.equal(hit.stdout, '', describe(`a codex ${mode} run`, hit));
+    assert.ok(hit.stderr.startsWith(tail), describe(`a codex ${mode} run passes its stderr through`, hit));
+    const until = CODEX_LIMIT_LINE.exec(hit.stderr.slice(tail.length))?.[1];
+    assert.ok(until !== undefined, describe(`a codex ${mode} run`, hit));
+    assert.ok(Date.parse(until) >= started + heldMs && Date.parse(until) <= ended + heldMs, `${mode}: ${until}`);
+    assert.deepEqual(await blocks({ state }), { codex: until });
+  }
+}
+
+async function routedCodexIsHeldUntilItsFiveHourReset(ctx) {
+  const reset = inHours(3);
+  const state = await stateDir({ codex: [{ label: '5h', kind: 'rolling', usedPct: 50, resetsAt: reset }, ...weekly(50)] });
+  const repo = await tempDir();
+  const hit = await dandelion(headless(await promptFile('credits'), repo), { ...ctx, state });
+  assert.deepEqual(hit, { stdout: '', stderr: `${CREDITS_TAIL}dandelion: codex hit its limit; not routed until ${reset}\n`, status: 75 }, describe('a routed codex run out of credits', hit));
+  assert.deepEqual(await blocks({ state }), { codex: reset });
+  assert.equal(JSON.parse(await readFile(join(repo, 'seen-codex.json'), 'utf8')).args.join(' '), '--model model-i -c model_reasoning_effort=high -p');
+  const next = await dandelion(['run', '--headless', '--prompt-file', await promptFile('ok'), '--cwd', repo, '--max-age', '600'], { ...ctx, state });
+  assert.deepEqual(next, { stdout: '', stderr: 'none\n', status: 1 }, describe('the next call', next));
+}
+
 async function assertNoQaProcessLeft() {
   const entries = await readdir('/proc');
   for (const entry of entries.filter((name) => /^\d+$/.test(name) && Number(name) !== process.pid)) {
@@ -228,6 +263,8 @@ export default async function () {
     await onlyTheFinalFailedResultCounts(ctx);
     await expiredBlockIsIgnored(ctx);
     await leftoverProcessDoesNotHoldItOpen(ctx);
+    await codexSeatIsHeldForTheTimeItNames(ctx);
+    await routedCodexIsHeldUntilItsFiveHourReset(ctx);
   } finally {
     await Promise.all(temps.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   }
