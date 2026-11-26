@@ -102,6 +102,46 @@ describe('blockedUntil', () => {
     expect(blockedUntil('codex-animus', exitOf('', 1, 'ERROR: You’ve hit your usage limit. Try again at Jul 3rd, 2026 9:36 PM.\n'), summer)).toBe('2026-07-03T20:36:00.000Z');
   });
 
+  const QUOTA = 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 166h30m58s.';
+  const AGY_ERROR = `AGY_ERROR: ${JSON.stringify({ short_error: `RESOURCE_EXHAUSTED (code 429): ${QUOTA}`, status: 'RESOURCE_EXHAUSTED', error_code: 429, code_kind: 'http', retryable: true, error_id: '2b3d89f5-5997-47e7-98de-751fe95fc362-126' })}`;
+  const AGY_RUN = `I will wait for the subagents to deliver their reviews.\nerror: ${QUOTA} (response may be truncated)\n${AGY_ERROR}\n`;
+  const AGY_ENDED = { now: '2026-11-26T09:09:38.880Z', zone: 'Europe/London', windows: [FIVE_HOUR] };
+
+  it('holds agy until the quota reset it names, from the end of the run, as on 2026-11-26 at 09:09 for eu-parasol#119', () => {
+    expect(blockedUntil('agy', exitOf(AGY_RUN, 3), AGY_ENDED)).toBe('2026-12-03T07:40:36.880Z');
+    expect(blockedUntil('agy', exitOf('', 3, AGY_RUN), AGY_ENDED)).toBe('2026-12-03T07:40:36.880Z');
+  });
+
+  it.each<[string, string, string]>([
+    ['only the error line', `error: ${QUOTA} (response may be truncated)\n`, '2026-12-03T07:40:36.880Z'],
+    ['only the AGY_ERROR line', `${AGY_ERROR}\n`, '2026-12-03T07:40:36.880Z'],
+    ['the AGY_ERROR line after the error line, which wins', `error: Individual quota reached. Resets in 2h.\n${AGY_ERROR}\n`, '2026-12-03T07:40:36.880Z'],
+    ['the quota line, then four more lines', `error: ${QUOTA}\none\ntwo\n\nthree\nfour\n`, '2026-12-03T07:40:36.880Z'],
+    ['days, hours, minutes and seconds in lower case', 'error: Individual quota reached. resets in 1d2h3m4s.\n', '2026-11-27T11:12:42.880Z'],
+    ['minutes alone', 'error: Individual quota reached. Resets in 45m.\n', '2026-11-26T09:54:38.880Z'],
+    ['seconds alone', 'error: Individual quota reached. Resets in 30s.\n', '2026-11-26T09:10:08.880Z'],
+    ['no reset', 'error: Individual quota reached. Please upgrade your subscription.\n', '2026-11-26T10:09:38.880Z'],
+    ['a reset with no span', 'error: Individual quota reached. Resets in a while.\n', '2026-11-26T10:09:38.880Z'],
+    ['RESOURCE_EXHAUSTED with no short_error', `AGY_ERROR: ${JSON.stringify({ status: 'RESOURCE_EXHAUSTED' })}\n`, '2026-11-26T10:09:38.880Z']
+  ])('holds agy on %s', (_case, stderr, until) => {
+    expect(blockedUntil('agy', exitOf('', 1, stderr), AGY_ENDED)).toBe(until);
+  });
+
+  it.each<[string, string, string, number]>([
+    ['exit 0', AGY_RUN, '', 0],
+    ['another AGY_ERROR status', `AGY_ERROR: ${JSON.stringify({ short_error: 'UNAVAILABLE (code 503): Resets in 2h.', status: 'UNAVAILABLE' })}`, '', 1],
+    ['an AGY_ERROR line that is not JSON', 'AGY_ERROR: RESOURCE_EXHAUSTED Resets in 2h.', '', 1],
+    ['an AGY_ERROR line that is null', 'AGY_ERROR: null', '', 1],
+    ['an AGY_ERROR line that is not an object', `AGY_ERROR: ${JSON.stringify(['RESOURCE_EXHAUSTED'])}`, '', 1],
+    ['an AGY_ERROR mid-line', `note: ${AGY_ERROR}`, '', 1],
+    ['the JSON without its AGY_ERROR prefix', JSON.stringify({ short_error: QUOTA, status: 'RESOURCE_EXHAUSTED' }), '', 1],
+    ['the quota sentence mid-line', `note: error: ${QUOTA}`, '', 1],
+    ['the quota sentence without error:', QUOTA, '', 1],
+    ['the quota line, then five more lines', `error: ${QUOTA}\none\ntwo\nthree\nfour\nfive\n`, '', 1]
+  ])('does not hold agy on %s', (_case, stdout, stderr, status) => {
+    expect(blockedUntil('agy', exitOf(stdout, status, stderr), AGY_ENDED)).toBeUndefined();
+  });
+
   it('keeps the hour for claude and grok when a 5-hour window resets sooner', () => {
     const at = { ...ENDED, windows: [{ ...FIVE_HOUR, resetsAt: '2026-11-25T17:00:00.000Z' }] };
     expect(blockedUntil('claude', exitOf(resultLine("You've hit your individual spend limit")), at)).toBe('2026-11-25T17:49:00.000Z');
@@ -169,6 +209,10 @@ describe('reportedUntil', () => {
   it("holds grok for one hour on the JSON error a saved session ends with, as marestail wrote it for eu-parasol#34's 81-hardener", () => {
     expect(reportedUntil('grok', GROK_SESSION, AT)).toBe('2026-11-17T15:05:00.000Z');
     expect(reportedUntil('grok', 'Error: You’ve reached your free Grok Build usage limit for now.\n', AT)).toBe('2026-11-17T15:05:00.000Z');
+  });
+
+  it('holds agy until the reset its saved session names', () => {
+    expect(reportedUntil('agy', 'error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h10m.\n', AT)).toBe('2026-11-17T17:15:00.000Z');
   });
 
   it('holds codex until the time its saved session names', () => {

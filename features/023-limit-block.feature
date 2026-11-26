@@ -1,8 +1,8 @@
 Feature: 023 - block an account that hit its limit, and route around it
 
   Assumptions (the task is silent here):
-  - Claude Code's limit is recognised on `claude`, `claude-work` and `claude-animus`, grok's on `grok`, and codex's on `codex` and
-    `codex-animus` (see the codex scenarios at the end). `claude-deepseek` and `claude-ollama` run the claude CLI against other
+  - Claude Code's limit is recognised on `claude`, `claude-work` and `claude-animus`, grok's on `grok`, codex's on `codex` and
+    `codex-animus`, and agy's on `agy` (see the codex and agy scenarios at the end). `claude-deepseek` and `claude-ollama` run the claude CLI against other
     vendors, so their errors are not Anthropic limits and they are never blocked by this slice.
   - The final result is the last non-empty line of the child's stdout; when that is not a limit hit, the last non-empty line of
     its stderr. It must parse as a JSON object with `type` "result", `is_error` true and a `result` string whose first clause (the
@@ -26,6 +26,10 @@ Feature: 023 - block an account that hit its limit, and route around it
     A named time that is not after the run ended is ignored. With no time, the block ends at the soonest reset after the run
     ended among the rolling windows (codex's 5h) of the usages the run was routed on, else one hour after the run ended. A
     `--seat` reads no usage, and neither does `dandelion hit`, so both hold for the hour when codex names no time.
+  - An agy line is a limit when, trimmed, it starts with "error: Individual quota reached", or it is "AGY_ERROR: " followed by a JSON
+    object whose `status` is "RESOURCE_EXHAUSTED", and it is among the last five non-empty lines of the child's stderr, else of its
+    stdout. The last such line counts. agy's time is "Resets in [<d>d][<h>h][<m>m][<s>s]" (either case), counted from when the run
+    ended; with none, the block lasts one hour. agy's usage windows are not read.
 
   Background:
     Given a fixture routes file through DANDELION_ROUTES_FILE with the lines of qa/routes.fixture.json and a claude headless template
@@ -158,3 +162,26 @@ Feature: 023 - block an account that hit its limit, and route around it
       | "note: Your workspace is out of credits." mid-line                         | 1    | 1    | untouched |
       | the out-of-credits line, then five more lines                              | 1    | 1    | untouched |
       | "ERROR: stream disconnected before completion"                             | 1    | 1    | untouched |
+
+  Scenario: agy out of its individual quota is held until the reset it names, as on 2026-11-26 for eu-parasol#119
+    Given the fake agy exits 3 at 09:09:38.880 UTC on 2026-11-26 with these last lines
+      """
+      error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 166h30m58s. (response may be truncated)
+      AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 166h30m58s.","status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true,"error_id":"2b3d89f5-5997-47e7-98de-751fe95fc362-126"}
+      """
+    When the user runs `dandelion run --headless --seat "<agy line> agy" --prompt-file p --cwd d`
+    Then stderr ends with "dandelion: agy hit its limit; not routed until 2026-12-03T07:40:36.880Z"
+    And the exit code is 75, and blocked.json maps "agy" to "2026-12-03T07:40:36.880Z"
+
+  Scenario Outline: Only agy's own quota error near the end of a failed agy run counts
+    Given the fake agy prints <output> and exits <code>
+    When the user runs `dandelion run --headless --seat "<agy line> agy" --prompt-file p --cwd d`
+    Then the exit code is <exit> and blocked.json is <blocked>
+
+    Examples:
+      | output                                                                     | code | exit | blocked              |
+      | the quota line and the AGY_ERROR line, on stdout or stderr                 | 3    | 75   | written, for 166h30m58s |
+      | "error: Individual quota reached." naming no reset                         | 1    | 75   | written, for one hour |
+      | the quota line and the AGY_ERROR line                                      | 0    | 0    | untouched            |
+      | an AGY_ERROR line whose status is "UNAVAILABLE"                            | 1    | 1    | untouched            |
+      | the quota line, then five more lines                                       | 1    | 1    | untouched            |

@@ -20,6 +20,12 @@ const CODEX_LIMIT_LINE = /^dandelion: codex hit its limit; not routed until (\d{
 const CREDITS = 'ERROR: Your workspace is out of credits. Ask your workspace owner to refill in order to continue.';
 const CREDITS_TAIL = `${CREDITS}\n${CREDITS}\ntokens used\n175,593\n`;
 const USAGE_TAIL = 'ERROR: You’ve hit your usage limit. To get more access now, send a request to your admin or try again in 2 hours 5 minutes.\ntokens used\n9,912\n';
+const AGY_LIMIT_LINE = /^dandelion: agy hit its limit; not routed until (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\n$/;
+const QUOTA = 'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 166h30m58s.';
+const AGY_ERROR = `AGY_ERROR: ${JSON.stringify({ short_error: `RESOURCE_EXHAUSTED (code 429): ${QUOTA}`, status: 'RESOURCE_EXHAUSTED', error_code: 429, code_kind: 'http', retryable: true, error_id: '2b3d89f5-5997-47e7-98de-751fe95fc362-126' })}`;
+const QUOTA_TAIL = `I will wait for the subagents to deliver their reviews.\nerror: ${QUOTA} (response may be truncated)\n${AGY_ERROR}\n`;
+const QUOTA_NO_RESET = 'error: Individual quota reached. Please upgrade your subscription to increase your limits.\n';
+const QUOTA_MS = ((166 * 60 + 30) * 60 + 58) * 1000;
 
 const FAKE_CLI = `#!/usr/bin/env node
 const fs = require('node:fs'), path = require('node:path'), { spawn } = require('node:child_process');
@@ -41,7 +47,9 @@ const outputs = {
   'not-error': [result(SPEND, false) + '\\n', '', 1],
   zero: [result(SPEND, true) + '\\n', '', 0],
   credits: ['', ${JSON.stringify(CREDITS_TAIL)}, 1],
-  usage: ['', ${JSON.stringify(USAGE_TAIL)}, 1]
+  usage: ['', ${JSON.stringify(USAGE_TAIL)}, 1],
+  quota: [${JSON.stringify(QUOTA_TAIL)}, '', 3],
+  'quota-no-reset': ['', ${JSON.stringify(QUOTA_NO_RESET)}, 1]
 };
 const [out, err, code] = outputs[mode] || ['fake stdout\\n', 'fake stderr\\n', 7];
 process.stdout.write(out);
@@ -63,7 +71,7 @@ async function fakeBin() {
   await symlink('/bin/sh', join(dir, 'sh'));
   await writeFile(join(dir, 'fake-cli'), FAKE_CLI);
   await chmod(join(dir, 'fake-cli'), 0o755);
-  for (const name of ['claude', 'codex']) await symlink('fake-cli', join(dir, name));
+  for (const name of ['claude', 'codex', 'agy']) await symlink('fake-cli', join(dir, name));
   return dir;
 }
 
@@ -79,7 +87,7 @@ async function routesFile() {
   const fixture = JSON.parse(await readFile(ROUTES_FILE, 'utf8'));
   const template = { before: [], after: ['-p'], stdin: true };
   const file = join(await tempDir(), 'routes.json');
-  await writeFile(file, JSON.stringify({ ...fixture, headless: { claude: template, codex: template } }));
+  await writeFile(file, JSON.stringify({ ...fixture, headless: { claude: template, codex: template, agy: template } }));
   return file;
 }
 
@@ -246,6 +254,24 @@ async function routedCodexIsHeldUntilItsFiveHourReset(ctx) {
   assert.deepEqual(next, { stdout: '', stderr: 'none\n', status: 1 }, describe('the next call', next));
 }
 
+async function agySeatIsHeldUntilTheResetItNames(ctx) {
+  for (const [mode, out, err, heldMs] of [['quota', QUOTA_TAIL, '', QUOTA_MS], ['quota-no-reset', '', QUOTA_NO_RESET, HOUR_MS]]) {
+    const state = await stateDir();
+    const repo = await tempDir();
+    const started = Date.now();
+    const hit = await dandelion(headless(await promptFile(mode), repo, '--seat', 'model-c high agy'), { ...ctx, state });
+    const ended = Date.now();
+    assert.equal(hit.status, 75, describe(`an agy ${mode} run`, hit));
+    assert.equal(hit.stdout, out, describe(`an agy ${mode} run passes its stdout through`, hit));
+    assert.ok(hit.stderr.startsWith(err), describe(`an agy ${mode} run passes its stderr through`, hit));
+    const until = AGY_LIMIT_LINE.exec(hit.stderr.slice(err.length))?.[1];
+    assert.ok(until !== undefined, describe(`an agy ${mode} run`, hit));
+    assert.ok(Date.parse(until) >= started + heldMs && Date.parse(until) <= ended + heldMs, `${mode}: ${until}`);
+    assert.deepEqual(await blocks({ state }), { agy: until });
+    assert.equal(JSON.parse(await readFile(join(repo, 'seen-agy.json'), 'utf8')).args.join(' '), '--model model-c -p');
+  }
+}
+
 async function assertNoQaProcessLeft() {
   const entries = await readdir('/proc');
   for (const entry of entries.filter((name) => /^\d+$/.test(name) && Number(name) !== process.pid)) {
@@ -265,6 +291,7 @@ export default async function () {
     await leftoverProcessDoesNotHoldItOpen(ctx);
     await codexSeatIsHeldForTheTimeItNames(ctx);
     await routedCodexIsHeldUntilItsFiveHourReset(ctx);
+    await agySeatIsHeldUntilTheResetItNames(ctx);
   } finally {
     await Promise.all(temps.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   }

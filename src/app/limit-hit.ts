@@ -20,7 +20,8 @@ type Fields = Record<string, unknown>;
 
 const LIMIT_HIT = /^You['’]ve hit your (?:[^\s·]+ )*limits?\b/;
 const RESET_CLOCK = /\bresets (1[0-2]|0?[1-9])(?::([0-5]\d))? ?(am|pm)\b(?: \(([^)]+)\))?/i;
-const MINUTE_MS = 60 * 1000;
+const SECOND_MS = 1000;
+const MINUTE_MS = 60 * SECOND_MS;
 const HOUR_MS = 60 * MINUTE_MS;
 const FALLBACK_MS = HOUR_MS;
 const NOON = 12;
@@ -74,15 +75,18 @@ function grokLimit({ stdout, stderr }: Output): string | undefined {
 }
 
 const CODEX_LIMIT_LINES = /^(?:ERROR: )?(?:Your workspace is out of credits|You['’]ve hit your usage limit)\b.*$/gm;
-const CODEX_TAIL_LINES = 5;
+const TAIL_LINES = 5;
 
-function lastLines(text: string): string {
+function tailLines(text: string): string[] {
   return text
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line !== '')
-    .slice(-CODEX_TAIL_LINES)
-    .join('\n');
+    .slice(-TAIL_LINES);
+}
+
+function lastLines(text: string): string {
+  return tailLines(text).join('\n');
 }
 
 function codexLimitIn(text: string): string | undefined {
@@ -91,6 +95,33 @@ function codexLimitIn(text: string): string | undefined {
 
 function codexLimit({ stdout, stderr }: Output): string | undefined {
   return codexLimitIn(stderr) ?? codexLimitIn(stdout);
+}
+
+const AGY_QUOTA = /^error: Individual quota reached/;
+const AGY_ERROR = /^AGY_ERROR: (.*)/;
+
+function agyErrorOf(line: string): unknown {
+  return parsed(AGY_ERROR.exec(line)?.[1] ?? '');
+}
+
+function agyErrorSaid(line: string): string | undefined {
+  const value = agyErrorOf(line);
+  return isFields(value) && value['status'] === 'RESOURCE_EXHAUSTED' ? String(value['short_error']) : undefined;
+}
+
+function agyLineSaid(line: string): string | undefined {
+  return AGY_QUOTA.test(line) ? line : agyErrorSaid(line);
+}
+
+function agyLimitIn(text: string): string | undefined {
+  return tailLines(text)
+    .map(agyLineSaid)
+    .filter((said) => said !== undefined)
+    .at(-1);
+}
+
+function agyLimit({ stdout, stderr }: Output): string | undefined {
+  return agyLimitIn(stderr) ?? agyLimitIn(stdout);
 }
 
 function hourLater(now: string): string {
@@ -120,14 +151,23 @@ function clockUntil(said: string, at: Moment): string {
 
 const TRY_AGAIN_IN = /\btry again in (?:(\d+) days? ?)?(?:(\d+) hours? ?)?(?:(\d+) minutes?)?/i;
 const SPAN_UNITS_MS = [24 * HOUR_MS, HOUR_MS, MINUTE_MS];
+const RESETS_IN = /resets in (?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/i;
+const RESET_UNITS_MS = [24 * HOUR_MS, HOUR_MS, MINUTE_MS, SECOND_MS];
 
-function spanMs([, ...counts]: string[]): number {
-  return counts.reduce((total, count, index) => total + Number(count ?? 0) * SPAN_UNITS_MS[index], 0);
+function spanMs([, ...counts]: string[], units: number[]): number {
+  return counts.reduce((total, count, index) => total + Number(count ?? 0) * units[index], 0);
+}
+
+function spanUntil(span: number, now: string): string | undefined {
+  return span === 0 ? undefined : new Date(Date.parse(now) + span).toISOString();
 }
 
 function inUntil(said: string, now: string): string | undefined {
-  const span = spanMs(TRY_AGAIN_IN.exec(said) ?? []);
-  return span === 0 ? undefined : new Date(Date.parse(now) + span).toISOString();
+  return spanUntil(spanMs(TRY_AGAIN_IN.exec(said) ?? [], SPAN_UNITS_MS), now);
+}
+
+function agyUntil(said: string, at: Moment): string {
+  return spanUntil(spanMs(RESETS_IN.exec(said) ?? [], RESET_UNITS_MS), at.now) ?? hourLater(at.now);
 }
 
 const TRY_AGAIN_AT = /\btry again at (?:([a-z]{3}) (\d{1,2})(?:st|nd|rd|th), (\d{4}) )?(1[0-2]|0?[1-9]):([0-5]\d) ?([ap]m)\b/i;
@@ -174,7 +214,8 @@ const HOLD_RULES: Partial<Record<string, HoldRule>> = {
   'claude-animus': CLAUDE_HOLD,
   grok: { said: grokLimit, until: clockUntil },
   codex: CODEX_HOLD,
-  'codex-animus': CODEX_HOLD
+  'codex-animus': CODEX_HOLD,
+  agy: { said: agyLimit, until: agyUntil }
 };
 
 function failed(status: ChildExit['status']): boolean {
